@@ -1,4 +1,4 @@
-<p align="center"><img src="assets/logo.png" width="112" height="112" alt="运营之旅客服洞察图标"></p>
+![运营之旅 · 客服洞察，聊天采集与经营分析](assets/banner.png)
 
 # 运营之旅 · 客服洞察
 
@@ -35,3 +35,4 @@ Chrome 采集工作台与跨类目客服聊天分析 Skill。
 
 运行 npm test，以及 node --test tests/workbench.test.js tests/history-core.test.js。
 真实平台采集需要在已登录的生意参谋账号里验证。合成页面与本机 ZIP 测试只验证相应流程。
+
