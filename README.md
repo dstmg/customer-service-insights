@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/logo.png" width="112" height="112" alt="运营之旅客服洞察图标"></p>
+
 # 运营之旅 · 客服洞察
 
 Chrome 采集工作台与跨类目客服聊天分析 Skill。
