@@ -1,0 +1,167 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>运营之旅 · 客服聊天记录分析</title>
+<style>
+:root{--ink:#0a0a0a;--ink-2:#525252;--ink-3:#737373;--line:#e5e7eb;--tint:#f7f8fa;--accent:#1d4ed8}
+*{box-sizing:border-box}body{margin:0;background:#fff;color:var(--ink);font:16px/1.75 "Noto Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif;-webkit-font-smoothing:antialiased}header{height:56px;border-bottom:1px solid var(--line);display:flex;align-items:center;padding:0 24px;font-weight:700}.layout{display:grid;grid-template-columns:224px minmax(0,840px);gap:32px;max-width:1176px;margin:auto;padding:32px 24px 64px}nav{position:sticky;top:24px;align-self:start;border:1px solid var(--line);border-radius:8px;padding:8px}nav a{display:block;padding:8px;color:var(--ink-2);text-decoration:none;border-radius:8px;font-size:14px}nav a[aria-current]{color:white;background:var(--ink)}:focus-visible{outline:2px solid var(--accent);outline-offset:2px}main{min-width:0;overflow-wrap:anywhere}h1{font-size:34px;line-height:1.25;margin:8px 0 16px}h2{font-size:20px}h3{font-size:18px;margin:0}p{margin:8px 0}.meta,small{color:var(--ink-3);font-size:13px}.notice{background:var(--tint);border-left:3px solid var(--accent);padding:16px;border-radius:8px;margin:16px 0 24px}article{border:1px solid var(--line);border-radius:8px;padding:16px;margin:16px 0}details{margin-top:8px}summary{cursor:pointer;color:var(--accent)}blockquote{margin:8px 0;padding:8px 16px;border-left:1px solid var(--line)}footer{margin-top:32px;padding-top:16px;border-top:1px solid var(--line)}[hidden]{display:none!important}@media(max-width:680px){.layout{display:block;padding:16px}nav{position:static;display:flex;flex-wrap:wrap;gap:8px;margin-bottom:24px}nav a{font-size:13px}h1{font-size:26px}}
+
+.chart-list{margin:16px 0}.chart-list ul{padding:0;margin:0 0 12px;list-style:none}.chart-list li{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 12px;margin-bottom:12px}.chart-list strong{font-variant-numeric:tabular-nums}.chart-list meter{grid-column:1/-1;width:100%;height:12px;appearance:none}.chart-list meter::-webkit-meter-bar{background:var(--tint);border:0;border-radius:8px}.chart-list meter::-webkit-meter-optimum-value{background:var(--accent);border-radius:8px}.chart-list meter::-moz-meter-bar{background:var(--accent);border-radius:8px}.chart-list figcaption{font-size:13px;color:var(--ink-2)}
+
+.report-tools{margin-bottom:20px}.report-tools select,.change-record input,.change-record textarea{font:inherit;max-width:100%;padding:4px 8px;border:1px solid var(--line);border-radius:8px}.change-record textarea{width:100%}.change-record label{display:block;margin-top:8px}.report-button{font:inherit;font-size:14px;color:var(--accent);background:#fff;border:1px solid var(--line);padding:4px 10px;border-radius:8px;cursor:pointer}.report-status{min-height:1.75em;color:var(--ink-2);font-size:14px}
+
+.heat-scroll{overflow:auto}.heat{border-collapse:collapse;width:100%;min-width:485px;font-size:13px;text-align:center}.heat caption{text-align:left;font-weight:700;margin-bottom:8px}.heat th,.heat td{padding:8px;border:1px solid var(--line)}.heat td{background:rgba(29,78,216,var(--shade));font-variant-numeric:tabular-nums}.chart-list li span small{display:block}
+
+.detail-launch{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:12px;margin:20px 0}.detail-launch a{display:grid;gap:4px;padding:16px;border:1px solid var(--line);border-radius:8px;text-decoration:none;color:var(--ink)}.detail-launch a:hover{border-color:var(--accent)}.detail-launch span{color:var(--accent)}.detail-tabs [role=tablist]{display:flex;flex-wrap:wrap;gap:8px;margin:16px 0;border-bottom:1px solid var(--line)}.detail-tabs [role=tab]{font:inherit;border:0;background:white;padding:8px 12px;cursor:pointer;color:var(--ink-2);border-bottom:2px solid transparent}.detail-tabs [aria-selected=true]{color:var(--accent);border-color:var(--accent)}
+
+.detail-launch{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:12px;margin:20px 0}.detail-launch a{display:grid;gap:4px;padding:16px;border:1px solid var(--line);border-radius:8px;text-decoration:none;color:var(--ink)}.detail-launch a:hover{border-color:var(--accent)}.detail-launch span{color:var(--accent)}.detail-tabs [role=tablist]{display:flex;flex-wrap:wrap;gap:8px;margin:16px 0;border-bottom:1px solid var(--line)}.detail-tabs [role=tab]{font:inherit;border:0;background:white;padding:8px 12px;cursor:pointer;color:var(--ink-2);border-bottom:2px solid transparent}.detail-tabs [aria-selected=true]{color:var(--accent);border-color:var(--accent)}
+
+body{background:#fafafa;color:#1a1a1a}header{background:white;position:sticky;top:0;z-index:10;gap:20px;height:68px}.wordmark{font-size:23px;letter-spacing:.08em;color:#2b59c3}.brand-product{font-size:13px;color:#5b6b86;border-left:1px solid #dce3ee;padding-left:20px}.layout{gap:40px}nav{background:white;top:92px;max-height:calc(100vh - 116px);overflow:auto}nav a[aria-current]{background:#e8f4fd;color:#123b8f}main{background:white;padding:24px;border:1px solid #dce3ee;border-radius:8px}h1{font-size:36px;font-weight:650}article{border:0;border-top:1px solid #dce3ee;border-radius:0;padding:20px 0}.meta,small{color:#5b6b86}@media(max-width:680px){header{height:auto;padding:12px 16px;gap:12px}.wordmark{font-size:20px}.brand-product{padding-left:12px;font-size:12px}.layout{padding:16px}main{padding:16px}h1{font-size:27px}}
+</style><header><strong class="wordmark">运营之旅</strong><span class="brand-product">客服聊天记录分析</span></header><div class="layout"><nav aria-label="报告目录"></nav><main><div class="report-tools" hidden><label>想先看什么 <select id="report-goal"></select></label></div><div id="main"></div><div class="report-status" role="status"></div></main></div>
+<script src="report-data.js"></script><script>
+const nav = document.querySelector('nav');
+const main = document.querySelector('#main');
+const status = document.querySelector('.report-status');
+const goal = document.querySelector('#report-goal');
+const goals = typeof REPORT_GOALS === 'undefined' ? [] : REPORT_GOALS;
+for (const item of goals) goal.add(new Option(item.label, item.id));
+goal.closest('.report-tools').hidden = goals.length < 2;
+for (const chapter of REPORT) {
+  const link = document.createElement('a');
+  link.href = '#' + chapter.id;
+  link.textContent = chapter.label;
+  nav.append(link);
+  const section = document.createElement('section');
+  section.id = chapter.id;
+  section.innerHTML = chapter.body;
+  main.append(section);
+}
+function openChapter() {
+  const requested = REPORT.find(chapter => '#' + chapter.id === location.hash);
+  if (requested && goal.value && requested.goals && !requested.goals.includes(goal.value)) goal.value = '';
+  const choices = REPORT.filter(chapter => !goal.value || !chapter.goals || chapter.goals.includes(goal.value));
+  const id = (requested ?? choices[0]).id;
+  for (const section of main.children) section.hidden = section.id !== id;
+  for (const link of nav.children) {
+    link.hidden = !choices.some(chapter => '#' + chapter.id === link.hash);
+    if (link.hash === '#' + id) link.setAttribute('aria-current', 'page');
+    else link.removeAttribute('aria-current');
+  }
+  window.scrollTo(0, 0);
+}
+goal.addEventListener('change', () => {
+  const first = REPORT.find(chapter => chapter.goals?.includes(goal.value)) ?? REPORT[0];
+  history.replaceState(null, '', '#' + first.id);
+  openChapter();
+});
+addEventListener('hashchange', openChapter);
+openChapter();
+
+for (const group of main.querySelectorAll('[data-detail-tabs]')) {
+  const tabs = [...group.querySelectorAll('[role=tab]')];
+  function selectTab(selected) {
+    for (const tab of tabs) {
+      const active = tab === selected;
+      tab.setAttribute('aria-selected', String(active));
+      tab.tabIndex = active ? 0 : -1;
+      document.getElementById(tab.getAttribute('aria-controls')).hidden = !active;
+    }
+  }
+  for (const tab of tabs) {
+    tab.addEventListener('click', () => selectTab(tab));
+    tab.addEventListener('keydown', event => {
+      const index = tabs.indexOf(tab);
+      const next = {ArrowLeft:(index+tabs.length-1)%tabs.length,ArrowRight:(index+1)%tabs.length,Home:0,End:tabs.length-1}[event.key];
+      if (next === undefined) return;
+      event.preventDefault();
+      selectTab(tabs[next]);
+      tabs[next].focus();
+    });
+  }
+}
+
+for (const group of main.querySelectorAll('[data-detail-tabs]')) {
+  const tabs = [...group.querySelectorAll('[role=tab]')];
+  function selectTab(selected) {
+    for (const tab of tabs) {
+      const active = tab === selected;
+      tab.setAttribute('aria-selected', String(active));
+      tab.tabIndex = active ? 0 : -1;
+      document.getElementById(tab.getAttribute('aria-controls')).hidden = !active;
+    }
+  }
+  for (const tab of tabs) {
+    tab.addEventListener('click', () => selectTab(tab));
+    tab.addEventListener('keydown', event => {
+      const index = tabs.indexOf(tab);
+      const next = {ArrowLeft:(index+tabs.length-1)%tabs.length,ArrowRight:(index+1)%tabs.length,Home:0,End:tabs.length-1}[event.key];
+      if (next === undefined) return;
+      event.preventDefault();
+      selectTab(tabs[next]);
+      tabs[next].focus();
+    });
+  }
+}
+
+const reportId = typeof REPORT_ID === 'undefined' ? '' : REPORT_ID;
+const forms = [...main.querySelectorAll('form[data-change]')];
+const key = 'customer-chat-review:' + reportId;
+let saved = {};
+if (reportId && forms.length) {
+  try {
+    const value = JSON.parse(localStorage.getItem(key) || '{}');
+    if (value && typeof value === 'object' && !Array.isArray(value)) saved = value;
+  } catch {}
+}
+function applyRecords(records) {
+  for (const form of forms) {
+    const item = records[form.dataset.change] || {};
+    for (const field of form.elements) {
+      if (field.name && typeof item[field.name] === 'string') field.value = item[field.name];
+    }
+  }
+}
+function captureRecords() {
+  return Object.fromEntries(forms.map(form => [form.dataset.change, Object.fromEntries(new FormData(form))]));
+}
+function saveRecords() {
+  try {
+    localStorage.setItem(key, JSON.stringify(captureRecords()));
+    status.textContent = '已保存到当前浏览器。';
+  } catch {
+    status.textContent = '当前浏览器无法保存。可以下载改动记录。';
+  }
+}
+applyRecords(saved);
+for (const form of forms) {
+  form.addEventListener('submit', event => {
+    event.preventDefault();
+    saveRecords();
+  });
+}
+main.addEventListener('click', async event => {
+  const button = event.target.closest('button');
+  if (!button) return;
+  if (button.matches('[data-copy-reply]')) {
+    const reply = button.parentElement.querySelector('[data-reply]');
+    try {
+      await navigator.clipboard.writeText(reply.textContent);
+      status.textContent = '话术已复制。';
+    } catch {
+      const range = document.createRange();
+      range.selectNodeContents(reply);
+      const selection = window.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+      status.textContent = '已选中话术，请按 Ctrl+C。';
+    }
+  }
+  if (button.matches('[data-export-changes]')) {
+    const data = { format: 'customer-chat-review-changes', version: 1, reportId, records: captureRecords() };
+    const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], {type: 'application/json'}));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = '客服改动记录.json';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    status.textContent = '已开始下载改动记录。';
+  }
+});
+</script></html>

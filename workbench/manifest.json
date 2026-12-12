@@ -1,0 +1,55 @@
+{
+  "manifest_version": 3,
+  "name": "运营之旅 · 客服洞察工作台",
+  "version": "0.9.1",
+  "description": "在生意参谋采集六类绩效与聊天，保存到本机工作台，支持历史去重和脱敏分析任务导出。",
+  "permissions": [
+    "storage"
+  ],
+  "host_permissions": [
+    "https://sycm.taobao.com/*"
+  ],
+  "action": {
+    "default_title": "打开客服洞察工作台",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png"
+    }
+  },
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'none'; connect-src 'self'"
+  },
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://sycm.taobao.com/*"
+      ],
+      "js": [
+        "collector-bridge.js"
+      ],
+      "run_at": "document_start",
+      "world": "ISOLATED"
+    },
+    {
+      "matches": [
+        "https://sycm.taobao.com/*"
+      ],
+      "js": [
+        "collector-transport.js",
+        "collector.js"
+      ],
+      "run_at": "document_idle",
+      "world": "MAIN"
+    }
+  ]
+}

@@ -1,0 +1,2823 @@
+// Local Chrome MAIN-world integration of the user-provided collector.
+// Original authorship and redistribution license remain unconfirmed.
+// ==UserScript==
+// @name         生意参谋绩效聊天自动导出器（新手引导版）
+// @namespace    local://sycm-product-chat-exporter
+// @version      2.1.1-beta.1
+// @description  4步导出绩效与聊天：读取范围、加入队列、运行采集、下载ZIP；六类状态可见，数据仅保存本机
+// @author       internal
+// @match        https://sycm.taobao.com/*
+// @run-at       document-idle
+// @grant        none
+// ==/UserScript==
+
+(function (root, factory) {
+    'use strict';
+
+    // This file integrates the user's supplied script for local use.
+    // Upstream authorship/license has not been independently confirmed.
+    if (root && root.document) {
+        const path = String(root.location.pathname || '').replace(/\/+$/, '');
+        if (root.location.hostname !== 'sycm.taobao.com' || path !== '/qos/service/frame/performance/detail/new') return;
+        if (root.__journeyCollectorIntegrated) return;
+        if (root.SycmProductChatExporter) {
+            const notify = () => {
+                if (root.document.getElementById('journey-collector-conflict')) return;
+                const notice = root.document.createElement('div');
+                notice.id = 'journey-collector-conflict';
+                notice.setAttribute('role', 'alert');
+                notice.textContent = '请先停用旧油猴导出脚本并刷新，以使用插件内采集';
+                notice.style.cssText = 'position:fixed;right:24px;top:24px;z-index:2147483647;max-width:440px;padding:16px 20px;background:#fff5ed;border:1px solid #e0b18b;border-radius:10px;color:#8b421a;font:14px/1.6 Arial,Microsoft YaHei,sans-serif;box-shadow:0 4px 20px #0002';
+                root.document.body.appendChild(notice);
+            };
+            if (root.document.body) notify();
+            else root.document.addEventListener('DOMContentLoaded', notify, {once: true});
+            return;
+        }
+        root.__journeyCollectorIntegrated = true;
+    }
+    const api = factory();
+    if (typeof module === 'object' && module.exports) module.exports = api;
+    if (root && root.document) {
+        root.SycmProductChatExporter = api;
+        api.bootstrap();
+    }
+})(typeof window !== 'undefined' ? window : null, function () {
+    'use strict';
+
+    const APP_VERSION = '2.1.1-beta.1';
+    const PARSER_VERSION = 1;
+    const DATA_SCHEMA_VERSION = 1;
+    const DB_NAME = 'sycm-product-chat-exporter';
+    const DB_VERSION = 3;
+    let dbPromise = null;
+
+    // Capture native fetch before installNetworkObserver monkey-patches window.fetch
+    // to prevent self-hooking double response.clone().json() and schema traversal.
+    const nativeFetch = typeof window !== 'undefined' && typeof window.fetch === 'function'
+        ? window.fetch.bind(window)
+        : (typeof fetch === 'function' ? fetch : null);
+
+    const LIST_PATH = '/csp/api/item/detail/cst/list.json';
+    const DETAIL_PATH = '/csp/api/detail/list';
+    const PAGE_ADAPTERS = Object.freeze({
+        product: { path: LIST_PATH, source: 'sycm_product_consultation', pageParam: 'page', rowsField: 'data', countField: 'recordCount', filePrefix: 'sycm', defaultPageSize: 100 },
+        reception: { path: '/csp/api/ww/consultation/detail/list', source: 'sycm_reception', pageParam: 'pageNo', rowsField: 'dataSource', countField: 'count', filePrefix: 'sycm_reception', defaultPageSize: 200 },
+        transaction: { path: '/csp/api/store/sale/detail/list', source: 'sycm_transaction', pageParam: 'pageNo', rowsField: 'dataSource', countField: 'count', filePrefix: 'sycm_transaction', defaultPageSize: 200 },
+        lost: { path: '/csp/api/inquiry/loss/list', source: 'sycm_lost_inquiry', pageParam: 'pageNo', rowsField: 'dataSource', countField: 'count', filePrefix: 'sycm_lost', defaultPageSize: 200 },
+        quality: { path: '/csp/api/evaluation/detail/list', source: 'sycm_quality_evaluation', pageParam: 'pageNo', rowsField: 'dataSource', countField: 'count', filePrefix: 'sycm_quality', defaultPageSize: 200 },
+        after_sale: { path: '/csp/api/refund/all/detail/list', source: 'sycm_after_sale', pageParam: 'pageNo', rowsField: 'dataSource', countField: 'count', filePrefix: 'sycm_after_sale', defaultPageSize: 200 }
+    });
+    const LIST_PAGE_SIZE_CANDIDATES = Object.freeze([200, 100, 50, 20, 10]);
+    const DIAGNOSTIC_LIST_PATHS = Object.freeze(Object.fromEntries(Object.entries(PAGE_ADAPTERS).filter(([key]) => key !== 'product').map(([key, adapter]) => [key, adapter.path])));
+    const SUPPORTED_PAGE_KEYS = new Set(Object.keys(PAGE_ADAPTERS));
+    const PERFORMANCE_PAGES = Object.freeze([
+        { key: 'reception', label: '接待明细', markers: ['接待人数', '接待时间'] },
+        { key: 'transaction', label: '成交明细', markers: ['成交金额', '成交订单'] },
+        { key: 'lost', label: '流失明细', markers: ['流失原因', '流失金额'] },
+        { key: 'quality', label: '质量明细', markers: ['评价类型', '评价结果', '邀评时间'] },
+        { key: 'product', label: '商品明细', markers: ['商品咨询明细', '商品推荐明细', '商品销售明细'] },
+        { key: 'after_sale', label: '售后明细', markers: ['售后原因', '售后服务'] }
+    ]);
+    const STATUS_LABELS = Object.freeze({ '8': '待定' });
+    const TERMINAL_SESSION_STATUSES = new Set(['success', 'empty']);
+    // Reception is the superset of shop chats (95%+ overlap with transaction/lost/quality); run it first for max cache hit rate.
+    const QUEUE_PAGE_PRIORITY = Object.freeze(['reception', 'product', 'transaction', 'lost', 'quality', 'after_sale']);
+    const detectedListPageSizes = new Map();
+
+    const state = {
+        phase: 'idle',
+        pauseRequested: false,
+        stopRequested: false,
+        runningPromise: null,
+        currentBatchId: '',
+        currentQuery: null,
+        currentPage: null,
+        modal: null,
+        lastError: '',
+        observedRequests: [],
+        networkObserverInstalled: false,
+        queryQueue: [],
+        queueRunningPromise: null,
+        queueStopRequested: false,
+        adaptiveConcurrency: 6,
+        exportBusy: false,
+        restoring: false,
+        restored: false,
+        runningQuery: null,
+        forceRefresh: false,
+        requestControllers: new Set(),
+        progress: null,
+        fatalError: null,
+        legacyCacheChecked: false,
+        hasLegacyUnbackfilledSessions: false,
+        config: {
+            maxRetries: 3,
+            retryBaseMs: 1200,
+            minDelayMs: 0,
+            maxDelayMs: 0,
+            minDispatchGapMs: 45,
+            listConcurrency: 4,
+            detailPageConcurrency: 3,
+            maxPages: 10000,
+            initialConcurrency: 6,
+            maxConcurrency: 8,
+            aimdGrowEvery: 25,
+            idbFlushBatchSize: 30,
+            idbFlushIntervalMs: 1500
+        }
+    };
+
+    class ExporterError extends Error {
+        constructor(code, message, options) {
+            super(message);
+            this.name = 'ExporterError';
+            this.code = code;
+            this.pause = Boolean(options?.pause);
+            this.details = options?.details || null;
+        }
+    }
+
+    const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+    const cleanText = value => String(value == null ? '' : value).replace(/\s+/g, ' ').trim();
+    const unique = values => Array.from(new Set((values || []).filter(Boolean)));
+    const compareAsc = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+
+    // Zero-clamping macrotask yield using MessageChannel (avoids Chrome 4ms/1000ms setTimeout clamping).
+    const yieldToMain = (() => {
+        if (typeof MessageChannel !== 'undefined') {
+            return () => new Promise(resolve => {
+                const channel = new MessageChannel();
+                channel.port1.onmessage = () => {
+                    channel.port1.close();
+                    channel.port2.close();
+                    resolve();
+                };
+                channel.port2.postMessage(null);
+            });
+        }
+        return () => new Promise(resolve => setTimeout(resolve, 0));
+    })();
+
+    function stableHash(value) {
+        let hash = 0xcbf29ce484222325n;
+        const text = String(value == null ? '' : value);
+        for (let index = 0; index < text.length; index += 1) {
+            hash ^= BigInt(text.charCodeAt(index));
+            hash = BigInt.asUintN(64, hash * 0x100000001b3n);
+        }
+        return hash.toString(16).padStart(16, '0');
+    }
+
+    function csvEscape(value) {
+        let text = value == null ? '' : String(value);
+        if (/^[\s]*[=+@-]/.test(text) || /^\d{16,}$/.test(text)) text = `'${text}`;
+        return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+    }
+
+    function normalizeDate(value) {
+        const text = cleanText(value);
+        const compact = text.match(/^(20\d{2})(\d{2})(\d{2})$/);
+        if (compact) return `${compact[1]}-${compact[2]}-${compact[3]}`;
+        const match = text.match(/(20\d{2})[-/.年](\d{1,2})[-/.月](\d{1,2})/);
+        if (!match) return '';
+        return `${match[1]}-${match[2].padStart(2, '0')}-${match[3].padStart(2, '0')}`;
+    }
+
+    function normalizeTimestamp(value) {
+        const text = cleanText(value);
+        const match = text.match(/(20\d{2})[-/.年](\d{1,2})[-/.月](\d{1,2})[日\sT]+(\d{1,2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?/);
+        if (!match) return '';
+        const milliseconds = match[7] ? `.${match[7].padEnd(3, '0')}` : '';
+        return `${match[1]}-${match[2].padStart(2, '0')}-${match[3].padStart(2, '0')}T${match[4].padStart(2, '0')}:${match[5]}:${match[6]}${milliseconds}+08:00`;
+    }
+
+    function safeFilePart(value) {
+        return cleanText(value).replace(/[\\/:*?"<>|]/g, '_').slice(0, 100) || 'unknown';
+    }
+
+    function isSilentAccount(row) {
+        const accountId = cleanText(row?.accountId);
+        const accountNick = cleanText(row?.accountNick);
+        return accountId === '-1' || accountNick === '静默';
+    }
+
+    function buildDataId(row) {
+        const parts = [row?.cstStatDate, row?.sellerId, row?.accountId, row?.byrId].map(cleanText);
+        if (parts.some(part => !part)) throw new ExporterError('invalid_consultation', '商品咨询记录缺少构造聊天键所需字段');
+        return parts.join('_');
+    }
+
+    function buildLostDataId(row) {
+        if (isSilentAccount(row)) throw new ExporterError('silent_order', '静默下单无客服聊天记录');
+        const parts = [row?.dateId || row?.ds, row?.sellerId, row?.accountId, row?.buyerId].map(cleanText);
+        if (parts.some(part => !part)) throw new ExporterError('invalid_lost_record', '流失记录缺少构造聊天键所需字段');
+        return parts.join('_');
+    }
+
+    function buildChatKey(dataId) {
+        return `sycm_chat_${stableHash(dataId)}`;
+    }
+
+    function buildConsultationId(row, dataId) {
+        const fingerprint = [
+            dataId,
+            row?.itemId || row?.item?.itemId,
+            row?.startTimeStr,
+            row?.endTimeStr,
+            row?.cstStatus
+        ].map(cleanText).join('\u001f');
+        return `sycm_consult_${stableHash(fingerprint)}`;
+    }
+
+    function extractUrls(text) {
+        return unique(String(text || '').match(/https?:\/\/[^\s<>"']+/gi) || []);
+    }
+
+    function extractProductId(textOrUrls) {
+        const text = Array.isArray(textOrUrls) ? textOrUrls.join(' ') : String(textOrUrls || '');
+        const match = text.match(/[?&](?:id|itemId)=(\d{5,})/i);
+        return match ? match[1] : '';
+    }
+
+    function inferMessageType(text, urls) {
+        const value = cleanText(text);
+        const allUrls = urls || extractUrls(value);
+        if (/系统提醒|当前用户来自|欢迎您光临本店/.test(value)) return 'system';
+        if (extractProductId(allUrls)) return 'product';
+        if (/\.(?:png|jpe?g|gif|webp)(?:\?|$)/i.test(allUrls.join(' ')) || /img\.alicdn\.com/i.test(allUrls.join(' '))) return 'image';
+        if (/订单|trade|order/i.test(value)) return 'order';
+        if (value) return 'text';
+        return 'unknown';
+    }
+
+    function statusLabel(code) {
+        return STATUS_LABELS[String(code == null ? '' : code)] || '';
+    }
+
+    function normalizeConsultation(row, batchId) {
+        if (!row || typeof row !== 'object') throw new ExporterError('invalid_consultation', '商品咨询记录不是对象');
+        const dataId = buildDataId(row);
+        const chatKey = buildChatKey(dataId);
+        const item = row.item || {};
+        const buyerIdHash = `buyer_${stableHash(row.byrId)}`;
+        const id = buildConsultationId(row, dataId);
+        return {
+            id: `${batchId}|${id}`,
+            consultation_id: id,
+            batch_id: batchId,
+            source: 'sycm_product_consultation',
+            data_id: dataId,
+            chat_key: chatKey,
+            consultation_date: normalizeDate(row.cstStatDate),
+            product_id: cleanText(row.itemId || item.itemId),
+            product_title: cleanText(item.title),
+            product_url: cleanText(item.detailUrl).replace(/^\/\//, 'https://'),
+            product_image_url: cleanText(item.pictUrl).replace(/^\/\//, 'https://'),
+            buyer_masked: cleanText(row.byrNick),
+            buyer_raw: '',
+            buyer_anonymous: buyerIdHash,
+            buyer_source_id: cleanText(row.byrId),
+            seller_id: cleanText(row.sellerId),
+            staff_account_id: cleanText(row.accountId),
+            staff_account_name: cleanText(row.accountNick),
+            staff_display_name: cleanText(row.psnNickName),
+            consultation_status_code: cleanText(row.cstStatus),
+            consultation_status_label: statusLabel(row.cstStatus),
+            start_time: normalizeTimestamp(row.startTimeStr),
+            end_time: normalizeTimestamp(row.endTimeStr),
+            capture_status: 'pending',
+            failure_reason: '',
+            captured_at: ''
+        };
+    }
+
+    function normalizeLostRecord(row, batchId) {
+        return normalizePerformanceRecord(row, batchId, 'lost');
+    }
+
+    function normalizePerformanceRecord(row, batchId, pageKey) {
+        const adapter = PAGE_ADAPTERS[pageKey];
+        if (!adapter || pageKey === 'product' || !row || typeof row !== 'object') throw new ExporterError('invalid_performance_record', '绩效明细记录或页面类型无效');
+        const silent = isSilentAccount(row);
+        let dataId = '';
+        if (!silent) {
+            try {
+                dataId = buildLostDataId(row);
+            } catch (_) { /* records without a complete chat key remain exportable */ }
+        }
+        const chatKey = dataId ? buildChatKey(dataId) : '';
+        const sourceRecordId = cleanText(row.id || row.orderId || row.caseId || row.mordId);
+        const startTime = row.startTime || row.createTime || row.servTime || row.caseCreateTime || row.ordPayTime || '';
+        const endTime = row.endTime || row.payTime || row.sendTime || row.caseEndTime || startTime;
+        // Include raw silent identity in fingerprint so silent orders without dataId never collide on recordId
+        const fingerprintKey = dataId || (silent ? [row.dateId || row.ds, row.sellerId, row.accountId, row.buyerId].map(cleanText).join('_') : '');
+        const fingerprint = [pageKey, fingerprintKey, sourceRecordId, row.itemId, startTime, endTime].map(cleanText).join('\u001f');
+        const recordId = `sycm_${pageKey}_${stableHash(fingerprint)}`;
+        const recordType = { reception: 'reception', transaction: 'transaction', lost: 'lost_inquiry', quality: 'quality_evaluation', after_sale: 'after_sale' }[pageKey];
+        const statusCode = {
+            reception: cleanText(row.isUnReply || 'reception'),
+            transaction: cleanText(row.payStatus || 'transaction'),
+            lost: 'lost',
+            quality: cleanText(row.lstEvaScore || row.source || 'evaluation'),
+            after_sale: cleanText(row.caseStatusId || row.caseStatus || 'after_sale')
+        }[pageKey];
+        const statusLabelValue = {
+            reception: cleanText(row.isUnReply || '接待记录'),
+            transaction: cleanText(row.payStatus || '成交记录'),
+            lost: '询单流失',
+            quality: '接待评价',
+            after_sale: cleanText(row.caseStatus || '售后记录')
+        }[pageKey];
+        return {
+            id: `${batchId}|${recordId}`,
+            consultation_id: recordId,
+            batch_id: batchId,
+            source: adapter.source,
+            record_type: recordType,
+            source_record_id: sourceRecordId,
+            data_id: dataId,
+            chat_key: chatKey,
+            consultation_date: normalizeDate(row.dateId || row.ds),
+            product_id: cleanText(row.itemId),
+            product_title: cleanText(row.itemTitle),
+            product_url: '',
+            product_image_url: '',
+            buyer_masked: cleanText(row.buyerNick),
+            buyer_raw: '',
+            buyer_anonymous: row.buyerId ? `buyer_${stableHash(row.buyerId)}` : '',
+            buyer_source_id: cleanText(row.buyerId),
+            seller_id: cleanText(row.sellerId),
+            staff_account_id: cleanText(row.accountId),
+            staff_account_name: cleanText(row.accountNick),
+            staff_display_name: cleanText(row.psnNickName),
+            consultation_status_code: statusCode,
+            consultation_status_label: statusLabelValue,
+            start_time: normalizeTimestamp(startTime),
+            end_time: normalizeTimestamp(endTime),
+            reception_seller_first: cleanText(row.isSellerFst),
+            reception_unreplied: cleanText(row.isUnReply),
+            order_id: cleanText(row.orderId),
+            parent_order_id: cleanText(row.mordId),
+            order_created_time: normalizeTimestamp(row.createTime),
+            order_pay_time: normalizeTimestamp(row.payTime || row.ordPayTime),
+            order_created_amount: row.createAmt == null ? '' : row.createAmt,
+            order_paid_amount: row.ordPayAmt == null ? '' : row.ordPayAmt,
+            pay_status: cleanText(row.payStatus),
+            evaluation_source: cleanText(row.source),
+            evaluation_score: cleanText(row.lstEvaScore),
+            service_time: normalizeTimestamp(row.servTime),
+            evaluation_send_time: normalizeTimestamp(row.sendTime),
+            after_sale_case_id: cleanText(row.caseId),
+            after_sale_scene: cleanText(row.caseSceneType),
+            after_sale_status: cleanText(row.caseStatus),
+            after_sale_reason_id: cleanText(row.fstReasonId),
+            after_sale_reason: cleanText(row.fstReasonName),
+            refund_claim_amount: row.refundClaimAmt == null ? '' : row.refundClaimAmt,
+            refund_real_amount: row.refundRealAmt == null ? '' : row.refundRealAmt,
+            seller_responsible: cleanText(row.isSlrRes),
+            refund_timeout: cleanText(row.isTimeoutRfd),
+            judgment_timeout: cleanText(row.isTimeoutJudge),
+            refund_processor: cleanText(row.refundProcessor),
+            action_list: cleanText(row.actionList),
+            capture_status: chatKey ? 'pending' : (silent ? 'silent_no_chat' : 'no_chat_key'),
+            failure_reason: chatKey ? '' : (silent ? '静默下单无客服聊天' : '平台未提供完整聊天关联字段'),
+            captured_at: ''
+        };
+    }
+
+    function isSellerName(name, context) {
+        const sender = cleanText(name);
+        const sellerNames = unique([
+            context.sellerNick,
+            context.accountNick,
+            context.staffDisplayName,
+            context.sellerDisplayName
+        ].map(cleanText));
+        return sellerNames.some(value => sender === value || sender.startsWith(`${value}:`) || value.startsWith(`${sender}:`));
+    }
+
+    function inferBuyerRaw(rows, context) {
+        for (const row of rows || []) {
+            for (const name of [row.userNickFrom, row.userNickTo]) {
+                const cleaned = cleanText(name);
+                if (cleaned && !isSellerName(cleaned, context)) return cleaned;
+            }
+        }
+        return '';
+    }
+
+    function normalizeMessage(row, context) {
+        if (!row || typeof row !== 'object') throw new ExporterError('invalid_message', '聊天消息不是对象');
+        const sourceMessageId = cleanText(row.msgId);
+        if (!sourceMessageId) throw new ExporterError('invalid_message', '聊天消息缺少 msgId');
+        const text = cleanText(row.msg);
+        const urls = extractUrls(text);
+        const senderDisplay = cleanText(row.userNickFrom || row.accountNick);
+        const senderRole = isSellerName(senderDisplay, context) ? 'seller' : 'buyer';
+        const globalMessageId = `gmsg_${stableHash(`sycm\u001f${sourceMessageId}`)}`;
+        const timestamp = normalizeTimestamp(row.gmtCreated);
+        const messageDate = normalizeDate(row.dateId || row.gmtCreated);
+        return {
+            id: buildBatchMessageId(context.batchId, context.chatKey, globalMessageId),
+            source: 'sycm',
+            schema_version: DATA_SCHEMA_VERSION,
+            batch_id: context.batchId,
+            source_message_id: sourceMessageId,
+            global_message_id: globalMessageId,
+            data_id: context.dataId,
+            chat_key: context.chatKey,
+            conversation_id: context.chatKey,
+            thread_id: context.chatKey,
+            staff: context.staffDisplayName || context.accountNick,
+            query_date: context.queryStartDate === context.queryEndDate ? context.queryStartDate : '',
+            query_start_date: context.queryStartDate,
+            query_end_date: context.queryEndDate,
+            consultation_date: messageDate,
+            timestamp,
+            timestamp_raw: cleanText(row.gmtCreated),
+            date: messageDate,
+            time: timestamp ? timestamp.slice(11, 19) : '',
+            sender_role: senderRole,
+            sender_display: senderDisplay,
+            receiver_display: cleanText(row.userNickTo),
+            buyer_raw: context.buyerRaw,
+            buyer_masked: context.buyerMasked,
+            buyer_anonymous: context.buyerAnonymous,
+            staff_account_id: cleanText(row.accountId || context.accountId),
+            staff_account_name: cleanText(row.accountNick || context.accountNick),
+            staff_display_name: context.staffDisplayName,
+            seller_id: cleanText(row.sellerId || context.sellerId),
+            message_type: inferMessageType(text, urls),
+            text,
+            urls,
+            image_urls: urls.filter(url => /img\.alicdn\.com|\.(?:png|jpe?g|gif|webp)(?:\?|$)/i.test(url)),
+            product_id: extractProductId(urls),
+            order_id: '',
+            capture_status: 'captured'
+        };
+    }
+
+    function buildBatchMessageId(batchId, chatKey, globalMessageId) {
+        return `${batchId}|${chatKey}|${globalMessageId}`;
+    }
+
+    // Supports concurrent page fetching for pages 2..N once page 1 reveals expectedCount and pageSize.
+    async function collectPaginatedRows(fetchPage, options = {}) {
+        const maxPages = options.maxPages || 10000;
+        const getRows = options.getRows || (payload => payload.rows);
+        const getCount = options.getCount || (payload => payload.count);
+        const concurrency = Math.max(1, Number(options.concurrency) || 1);
+        let expectedCount;
+
+        function readPage(payload) {
+            const rows = getRows(payload);
+            const count = Number(getCount(payload));
+            if (!Array.isArray(rows) || !Number.isFinite(count) || count < 0) {
+                throw new ExporterError('schema_changed', '分页接口返回结构不符合预期', { pause: true });
+            }
+            if (expectedCount !== undefined && count !== expectedCount) {
+                throw new ExporterError('count_changed', `运行期间记录总数从 ${expectedCount} 变为 ${count}`, { pause: true });
+            }
+            return { rows, count };
+        }
+
+        const first = readPage(await fetchPage(1));
+        expectedCount = first.count;
+        if (first.rows.length >= expectedCount) {
+            if (first.rows.length !== expectedCount) {
+                throw new ExporterError('count_mismatch', `接口声明 ${expectedCount} 条，实际取得 ${first.rows.length} 条`, { pause: true });
+            }
+            return { rows: first.rows, expectedCount };
+        }
+        const rows = [];
+        const fingerprints = new Set();
+
+        function appendPage(page, pageRows) {
+            if (!pageRows.length && rows.length < expectedCount) {
+                throw new ExporterError('premature_empty_page', `第 ${page} 页为空，但仅取得 ${rows.length}/${expectedCount} 条`, { pause: true });
+            }
+            if (!pageRows.length) return;
+            const fingerprint = stableHash(JSON.stringify(pageRows));
+            if (fingerprints.has(fingerprint)) {
+                throw new ExporterError('repeated_page', `第 ${page} 页与先前页面重复`, { pause: true });
+            }
+            fingerprints.add(fingerprint);
+            // Avoid spread argument limits for exceptionally large API pages.
+            for (const row of pageRows) rows.push(row);
+        }
+
+        appendPage(1, first.rows);
+        const estimatedPages = first.rows.length ? Math.min(maxPages, Math.ceil(expectedCount / first.rows.length)) : 1;
+        let nextPage = 2;
+        if (rows.length < expectedCount && concurrency > 1 && estimatedPages > 1) {
+            const pages = new Map();
+            let cursor = 2;
+            let failure;
+            const worker = async () => {
+                try {
+                    while (!failure && cursor <= estimatedPages) {
+                        const page = cursor++;
+                        pages.set(page, readPage(await fetchPage(page)).rows);
+                    }
+                } catch (error) { failure = failure || error; }
+            };
+            // Settle in-flight work before propagating an error; no detached fetches.
+            await Promise.all(Array.from({ length: Math.min(concurrency, estimatedPages - 1) }, worker));
+            if (failure) throw failure;
+            for (let page = 2; page <= estimatedPages; page += 1) appendPage(page, pages.get(page) || []);
+            nextPage = estimatedPages + 1;
+        }
+        for (let page = nextPage; page <= maxPages && rows.length < expectedCount; page += 1) {
+            appendPage(page, readPage(await fetchPage(page)).rows);
+        }
+        if (rows.length !== expectedCount) {
+            throw new ExporterError('count_mismatch', `接口声明 ${expectedCount} 条，实际取得 ${rows.length} 条`, { pause: true });
+        }
+        return { rows, expectedCount };
+    }
+
+    function canonicalRow(value) {
+        if (Array.isArray(value)) return `[${value.map(canonicalRow).join(',')}]`;
+        if (value && typeof value === 'object') return `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canonicalRow(value[key])}`).join(',')}}`;
+        return JSON.stringify(value);
+    }
+
+    // Lazy canonicalRow: only compute deep canonical fingerprint when an ID actually collides (>1 occurrence).
+    function auditProductPages(pages, batchId, normalizeRow = normalizeConsultation) {
+        const groups = new Map();
+        pages.forEach((rows, pageIndex) => rows.forEach((raw, rowIndex) => {
+            const row = normalizeRow(raw, batchId);
+            let list = groups.get(row.id);
+            if (!list) {
+                list = [];
+                groups.set(row.id, list);
+            }
+            list.push({ row, raw, page: pageIndex + 1, row_index: rowIndex + 1 });
+        }));
+        const conflicts = [];
+        const rows = [];
+        for (const entries of groups.values()) {
+            if (entries.length === 1) {
+                rows.push({ ...entries[0].row, list_record_status: 'unique', list_occurrence_count: 1 });
+                continue;
+            }
+            const withFp = entries.map(entry => ({ ...entry, fingerprint: canonicalRow(entry.raw) }));
+            const kind = new Set(withFp.map(entry => entry.fingerprint)).size === 1 ? 'duplicate_unverified' : 'identity_conflict';
+            rows.push({ ...withFp[0].row, list_record_status: kind, list_occurrence_count: withFp.length });
+            const fields = unique(withFp.flatMap(entry => Object.keys(entry.raw)));
+            conflicts.push({
+                consultation_id: withFp[0].row.consultation_id,
+                kind,
+                differing_fields: fields.filter(key => new Set(withFp.map(entry => canonicalRow(entry.raw[key]))).size > 1),
+                occurrences: withFp.map(entry => ({ page: entry.page, row_index: entry.row_index, row_hash: stableHash(entry.fingerprint) }))
+            });
+        }
+        return { rows, audit: {
+            raw_record_count: pages.reduce((sum, page) => sum + page.length, 0),
+            unique_record_count: rows.length,
+            duplicate_extra_count: conflicts.reduce((sum, conflict) => sum + conflict.occurrences.length - 1, 0),
+            unresolved_groups: conflicts.length,
+            conflicts
+        } };
+    }
+
+    // Checkpoints contain source rows only, never query URLs or request tokens.
+    // Supports concurrent page fetching + batched checkpoint persistence.
+    async function collectProductPages(fetchPage, options = {}) {
+        const checkpoint = options.checkpoint?.version === 1 ? options.checkpoint : { version: 1, pages: [], expectedCount: null };
+        const listConcurrency = Math.max(1, Number(options.concurrency) || 1);
+        const checkpointEvery = Math.max(1, Number(options.checkpointEvery) || 5);
+        const save = async () => { if (options.onCheckpoint) await options.onCheckpoint(checkpoint); };
+        const checked = async page => {
+            const result = await fetchPage(page);
+            if (!Array.isArray(result?.rows) || !Number.isInteger(Number(result.count)) || Number(result.count) < 0) {
+                throw new ExporterError('schema_changed', '商品明细分页字段异常', { pause: true });
+            }
+            return { rows: result.rows, count: Number(result.count) };
+        };
+        const first = await checked(1);
+        if (checkpoint.invalidated) checkpoint.pages = [];
+        checkpoint.invalidated = false;
+        if (checkpoint.pages.length && (checkpoint.expectedCount !== first.count || checkpoint.pages[0].length !== first.rows.length || canonicalRow(checkpoint.pages[0]) !== canonicalRow(first.rows))) {
+            checkpoint.pages = [];
+        }
+        if (checkpoint.pages.length > 1) {
+            const tail = await checked(checkpoint.pages.length);
+            if (tail.count !== first.count || canonicalRow(tail.rows) !== canonicalRow(checkpoint.pages.at(-1))) checkpoint.pages = [];
+        }
+        checkpoint.expectedCount = first.count;
+        checkpoint.pages[0] = first.rows;
+        checkpoint.audit = null;
+        await save();
+        const readPage = async page => {
+            const result = await checked(page);
+            if (result.count !== checkpoint.expectedCount) {
+                checkpoint.invalidated = true;
+                await save();
+                throw new ExporterError('count_changed', '运行期间商品记录总数变化，请重新续传', { pause: true });
+            }
+            if (!result.rows.length && result.count) throw new ExporterError('premature_empty_page', `第 ${page} 页为空`, { pause: true });
+            return result.rows;
+        };
+        let count = checkpoint.pages.reduce((sum, page) => sum + page.length, 0);
+        if (!first.rows.length && first.count) throw new ExporterError('premature_empty_page', '第 1 页为空', { pause: true });
+
+        if (count < checkpoint.expectedCount) {
+            const maxPages = options.maxPages || 10000;
+            const pageSize = first.rows.length;
+            const totalPages = Math.min(maxPages, Math.ceil(checkpoint.expectedCount / pageSize));
+            const startPage = checkpoint.pages.length + 1;
+
+            if (listConcurrency > 1 && totalPages >= startPage) {
+                const pagesToFetch = [];
+                for (let p = startPage; p <= totalPages; p += 1) pagesToFetch.push(p);
+                let cursor = 0;
+                let completedSinceSave = 0;
+                let saveChain = Promise.resolve();
+                const worker = async () => {
+                    while (cursor < pagesToFetch.length) {
+                        const pageNum = pagesToFetch[cursor++];
+                        const rows = await readPage(pageNum);
+                        checkpoint.pages[pageNum - 1] = rows;
+                        completedSinceSave += 1;
+                        if (completedSinceSave >= checkpointEvery) {
+                            completedSinceSave = 0;
+                            saveChain = saveChain.then(() => save());
+                            await saveChain;
+                        }
+                    }
+                };
+                await Promise.all(Array.from({ length: Math.min(listConcurrency, pagesToFetch.length) }, () => worker()));
+                await saveChain;
+                count = checkpoint.pages.reduce((sum, page) => sum + (page ? page.length : 0), 0);
+                await save();
+            }
+
+            // Fallback sequential loop if server returned variable page sizes
+            while (count < checkpoint.expectedCount && checkpoint.pages.length < maxPages) {
+                const rows = await readPage(checkpoint.pages.length + 1);
+                checkpoint.pages.push(rows);
+                count += rows.length;
+                if (checkpoint.pages.length % checkpointEvery === 0 || count >= checkpoint.expectedCount) {
+                    await save();
+                }
+            }
+        }
+
+        if (count !== checkpoint.expectedCount) throw new ExporterError('count_mismatch', `接口声明 ${checkpoint.expectedCount} 条，实际取得 ${count} 条`, { pause: true });
+        let result = auditProductPages(checkpoint.pages, options.batchId, options.normalizeRow);
+        const initialConflicts = result.audit.conflicts;
+        checkpoint.audit = result.audit;
+        await save();
+        let rounds = 0;
+        // Two bounded passes: replace pages, never union overlapping snapshots.
+        while (result.audit.unresolved_groups && rounds < 2) {
+            const affected = new Set();
+            for (const conflict of result.audit.conflicts) for (const occurrence of conflict.occurrences) {
+                for (const page of [occurrence.page - 1, occurrence.page, occurrence.page + 1]) {
+                    if (page > 0 && page <= checkpoint.pages.length) affected.add(page);
+                }
+            }
+            const retryPages = Array.from(affected).sort((a, b) => a - b).slice(0, 20);
+            rounds += 1;
+            for (const page of retryPages) {
+                options.onRecheck?.(page, rounds);
+                const rows = await readPage(page);
+                if (rows.length !== checkpoint.pages[page - 1].length) {
+                    checkpoint.invalidated = true;
+                    await save();
+                    throw new ExporterError('page_size_changed', `复查第 ${page} 页记录数变化，请续传重查`, { pause: true });
+                }
+                checkpoint.pages[page - 1] = rows;
+            }
+            await save();
+            result = auditProductPages(checkpoint.pages, options.batchId, options.normalizeRow);
+            checkpoint.audit = result.audit;
+            await save();
+        }
+        result.audit.recheck_rounds = rounds;
+        result.audit.initial_conflicts = initialConflicts;
+        checkpoint.audit = result.audit;
+        await save();
+        return { rows: checkpoint.pages.flat(), normalizedRows: result.rows, expectedCount: checkpoint.expectedCount, audit: result.audit };
+    }
+
+    function summarizeCompleteness(batch, consultations, sessions, messages) {
+        const uniqueChats = new Set(consultations.map(row => row.chat_key).filter(Boolean));
+        const noChatKeyCount = consultations.filter(row => !row.chat_key).length;
+        const sessionByChat = new Map(sessions.map(session => [session.chat_key, session]));
+        const success = sessions.filter(session => session.status === 'success').length;
+        const empty = sessions.filter(session => session.status === 'empty').length;
+        const failed = sessions.filter(session => session.status === 'failed').length;
+        const unprocessed = Array.from(uniqueChats).filter(chatKey => !['success', 'empty', 'failed'].includes(sessionByChat.get(chatKey)?.status)).length;
+        const messageCounts = new Map();
+        for (const message of messages) messageCounts.set(message.chat_key, (messageCounts.get(message.chat_key) || 0) + 1);
+        const messageMismatchCount = sessions.filter(session => TERMINAL_SESSION_STATUSES.has(session.status) && (
+            (messageCounts.get(session.chat_key) || 0) !== session.message_count
+            || !Number.isInteger(session.source_message_count)
+            || session.source_message_count !== session.message_count
+            || (session.status === 'empty' && session.message_count !== 0)
+        )).length;
+        const messageCountMatches = messageMismatchCount === 0;
+        const platformCount = Number(batch?.platform_record_count || 0);
+        const consultationsMatch = platformCount === consultations.length;
+        const listIntegrityOk = !batch?.list_audit?.unresolved_groups;
+        const sessionsAccounted = uniqueChats.size === success + empty + failed && unprocessed === 0;
+        const orphanMessages = messages.filter(message => !uniqueChats.has(message.chat_key)).length;
+        return {
+            platform_record_count: platformCount,
+            saved_consultation_count: consultations.length,
+            unique_chat_count: uniqueChats.size,
+            no_chat_key_count: noChatKeyCount,
+            success_count: success,
+            empty_count: empty,
+            failed_count: failed,
+            unprocessed_count: unprocessed,
+            saved_message_count: messages.length,
+            message_mismatch_count: messageMismatchCount,
+            orphan_message_count: orphanMessages,
+            consultations_match: consultationsMatch,
+            list_integrity_ok: listIntegrityOk,
+            list_conflict_count: Number(batch?.list_audit?.unresolved_groups || 0),
+            sessions_accounted: sessionsAccounted,
+            message_count_matches: messageCountMatches,
+            complete: consultationsMatch && listIntegrityOk && sessionsAccounted && messageCountMatches && failed === 0 && orphanMessages === 0 && batch?.shop_verified !== false
+        };
+    }
+
+    function openDb() {
+        if (typeof indexedDB === 'undefined') return Promise.reject(new ExporterError('indexeddb_unavailable', '当前浏览器不支持 IndexedDB'));
+        if (dbPromise) return dbPromise;
+        dbPromise = new Promise((resolve, reject) => {
+            const request = indexedDB.open(DB_NAME, DB_VERSION);
+            let blocked = false;
+            request.onupgradeneeded = () => {
+                const db = request.result;
+                const transaction = request.transaction;
+                for (const storeName of ['batches', 'consultations', 'sessions', 'messages']) {
+                    const store = db.objectStoreNames.contains(storeName)
+                        ? transaction.objectStore(storeName)
+                        : db.createObjectStore(storeName, { keyPath: 'id' });
+                    if (storeName !== 'batches' && !store.indexNames.contains('batch_id')) store.createIndex('batch_id', 'batch_id', { unique: false });
+                    if (storeName === 'consultations' || storeName === 'sessions' || storeName === 'messages') {
+                        if (!store.indexNames.contains('chat_key')) store.createIndex('chat_key', 'chat_key', { unique: false });
+                    }
+                }
+                if (!db.objectStoreNames.contains('chat_cache')) db.createObjectStore('chat_cache', { keyPath: 'chat_key' });
+                if (!db.objectStoreNames.contains('settings')) db.createObjectStore('settings', { keyPath: 'id' });
+                if (!db.objectStoreNames.contains('list_pages')) {
+                    const store = db.createObjectStore('list_pages', { keyPath: 'id' });
+                    store.createIndex('batch_id', 'batch_id', { unique: false });
+                }
+            };
+            request.onblocked = () => { blocked = true; reject(new ExporterError('db_blocked', '数据库升级等待旧标签页关闭；请先关闭其他旧版插件页面', { pause: true })); };
+            request.onsuccess = () => {
+                const db = request.result;
+                if (blocked) { db.close(); return; }
+                db.onversionchange = () => { db.close(); dbPromise = null; };
+                db.onclose = () => { dbPromise = null; };
+                resolve(db);
+            };
+            request.onerror = () => reject(request.error);
+        }).catch(error => { dbPromise = null; throw error; });
+        return dbPromise;
+    }
+
+    async function dbWrite(puts, deletes = {}) {
+        const storeNames = unique([
+            ...Object.entries(puts || {}).filter(([, rows]) => rows && rows.length).map(([name]) => name),
+            ...Object.entries(deletes || {}).filter(([, keys]) => keys && keys.length).map(([name]) => name)
+        ]);
+        if (!storeNames.length) return;
+        const db = await openDb();
+        return new Promise((resolve, reject) => {
+            const transaction = db.transaction(storeNames, 'readwrite');
+            transaction.oncomplete = () => resolve();
+            transaction.onabort = transaction.onerror = () => reject(new ExporterError('storage_error', `本地保存失败：${transaction.error?.message || '事务中断'}`, { pause: true }));
+            try {
+                for (const [name, keys] of Object.entries(deletes || {})) {
+                    if (!keys || !keys.length) continue;
+                    const store = transaction.objectStore(name);
+                    for (const key of keys) store.delete(key);
+                }
+                for (const [name, rows] of Object.entries(puts || {})) {
+                    if (!rows || !rows.length) continue;
+                    const store = transaction.objectStore(name);
+                    for (const row of rows) store.put(row);
+                }
+            } catch (error) { transaction.abort(); reject(new ExporterError('storage_error', error.message, { pause: true })); }
+        });
+    }
+
+    async function dbPut(storeName, value) { await dbWrite({ [storeName]: [value] }); return value; }
+
+    async function dbGet(storeName, key) {
+        const db = await openDb();
+        return new Promise((resolve, reject) => {
+            const request = db.transaction(storeName, 'readonly').objectStore(storeName).get(key);
+            request.onsuccess = () => resolve(request.result);
+            request.onerror = () => reject(request.error);
+        });
+    }
+
+    async function dbGetMany(storeName, keys) {
+        if (!keys || !keys.length) return new Map();
+        const db = await openDb();
+        return new Promise((resolve, reject) => {
+            const map = new Map();
+            const tx = db.transaction(storeName, 'readonly');
+            const store = tx.objectStore(storeName);
+            for (const key of keys) {
+                const req = store.get(key);
+                req.onsuccess = () => { if (req.result !== undefined) map.set(key, req.result); };
+            }
+            tx.oncomplete = () => resolve(map);
+            tx.onabort = tx.onerror = () => reject(tx.error);
+        });
+    }
+
+    async function dbGetByBatch(storeName, batchId) {
+        const db = await openDb();
+        return new Promise((resolve, reject) => {
+            const transaction = db.transaction(storeName, 'readonly');
+            const index = transaction.objectStore(storeName).index('batch_id');
+            const request = index.getAll(IDBKeyRange.only(batchId));
+            request.onsuccess = () => resolve(request.result || []);
+            request.onerror = () => reject(request.error);
+        });
+    }
+
+    async function dbGetByIndex(storeName, indexName, key) {
+        const db = await openDb();
+        return new Promise((resolve, reject) => {
+            const transaction = db.transaction(storeName, 'readonly');
+            const request = transaction.objectStore(storeName).index(indexName).getAll(IDBKeyRange.only(key));
+            request.onsuccess = () => resolve(request.result || []);
+            request.onerror = () => reject(request.error);
+        });
+    }
+
+    async function dbCount(storeName) {
+        const db = await openDb();
+        return new Promise((resolve, reject) => {
+            const req = db.transaction(storeName, 'readonly').objectStore(storeName).count();
+            req.onsuccess = () => resolve(req.result || 0);
+            req.onerror = () => reject(req.error);
+        });
+    }
+
+    function selectActiveSnapshot(snapshot) {
+        const { batch } = snapshot;
+        const active = Array.isArray(batch?.active_consultation_ids) ? new Set(batch.active_consultation_ids) : null;
+        const consultations = active ? snapshot.consultations.filter(row => active.has(row.id)) : snapshot.consultations;
+        const chats = new Set(consultations.map(row => row.chat_key).filter(Boolean));
+        return { batch, consultations, sessions: snapshot.sessions.filter(row => chats.has(row.chat_key)), messages: snapshot.messages.filter(row => chats.has(row.chat_key)) };
+    }
+
+    async function readSnapshot(batchId) {
+        const db = await openDb();
+        return new Promise((resolve, reject) => {
+            const tx = db.transaction(['batches', 'consultations', 'sessions', 'messages'], 'readonly');
+            const result = {};
+            const request = tx.objectStore('batches').get(batchId);
+            request.onsuccess = () => { result.batch = request.result; };
+            for (const name of ['consultations', 'sessions', 'messages']) {
+                const req = tx.objectStore(name).index('batch_id').getAll(IDBKeyRange.only(batchId));
+                req.onsuccess = () => { result[name] = req.result || []; };
+            }
+            tx.oncomplete = () => resolve(selectActiveSnapshot(result));
+            tx.onabort = tx.onerror = () => reject(tx.error || new Error('读取快照失败'));
+        });
+    }
+
+    async function dbAll(name) {
+        const db = await openDb();
+        return new Promise((resolve, reject) => {
+            const req = db.transaction(name).objectStore(name).getAll();
+            req.onsuccess = () => resolve(req.result || []);
+            req.onerror = () => reject(req.error);
+        });
+    }
+
+    // Micro-batch IndexedDB write buffer: coalesces per-session writes into ~1 transaction per 30 sessions / 1.5s.
+    class SessionWriteBuffer {
+        constructor(options = {}) {
+            this.maxSessions = options.maxSessions || state.config.idbFlushBatchSize || 30;
+            this.flushIntervalMs = options.flushIntervalMs || state.config.idbFlushIntervalMs || 1500;
+            this.writeFn = options.writeFn || dbWrite;
+            this.pendingSessions = [];
+            this.pendingMessages = [];
+            this.pendingConsultations = [];
+            this.pendingCaches = [];
+            this.pendingDeleteMsgIds = [];
+            this.lastFlushAt = Date.now();
+            this.flushing = Promise.resolve();
+            this.flushCount = 0;
+        }
+
+        enqueue({ session, messages, consultations, cache, deleteMessageIds }) {
+            if (session) this.pendingSessions.push(session);
+            if (messages && messages.length) this.pendingMessages.push(...messages);
+            if (consultations && consultations.length) this.pendingConsultations.push(...consultations);
+            if (cache) this.pendingCaches.push(cache);
+            if (deleteMessageIds && deleteMessageIds.length) this.pendingDeleteMsgIds.push(...deleteMessageIds);
+            const shouldFlush = this.pendingSessions.length >= this.maxSessions
+                || (Date.now() - this.lastFlushAt) >= this.flushIntervalMs;
+            if (shouldFlush) return this.flush();
+            return Promise.resolve();
+        }
+
+        flush() {
+            if (!this.pendingSessions.length && !this.pendingMessages.length && !this.pendingConsultations.length && !this.pendingCaches.length && !this.pendingDeleteMsgIds.length) {
+                return this.flushing;
+            }
+            const puts = {};
+            const deletes = {};
+            if (this.pendingSessions.length) puts.sessions = this.pendingSessions;
+            if (this.pendingMessages.length) puts.messages = this.pendingMessages;
+            if (this.pendingConsultations.length) puts.consultations = this.pendingConsultations;
+            if (this.pendingCaches.length) puts.chat_cache = this.pendingCaches;
+            if (this.pendingDeleteMsgIds.length) deletes.messages = this.pendingDeleteMsgIds;
+
+            this.pendingSessions = [];
+            this.pendingMessages = [];
+            this.pendingConsultations = [];
+            this.pendingCaches = [];
+            this.pendingDeleteMsgIds = [];
+            this.lastFlushAt = Date.now();
+
+            this.flushing = this.flushing.then(async () => {
+                await this.writeFn(puts, deletes);
+                this.flushCount += 1;
+            });
+            return this.flushing;
+        }
+    }
+
+    // AIMD Adaptive Concurrency & Smooth Token-Bucket Pacer
+    class AdaptivePacer {
+        constructor(options = {}) {
+            this.minConcurrency = Math.max(1, Number(options.minConcurrency) || 1);
+            this.maxConcurrency = Math.max(this.minConcurrency, Number(options.maxConcurrency) || 8);
+            this.concurrency = Math.min(this.maxConcurrency, Math.max(this.minConcurrency, Number(options.initialConcurrency) || 6));
+            this.minDispatchGapMs = Math.max(0, Number(options.minDispatchGapMs) || 45);
+            this.growEvery = Math.max(5, Number(options.growEvery) || 25);
+            this.successStreak = 0;
+            this.nextDispatchAt = 0;
+            this.activeCount = 0;
+            this.waiters = [];
+        }
+
+        async acquire() {
+            while (this.activeCount >= this.concurrency) {
+                await new Promise(resolve => this.waiters.push(resolve));
+            }
+            this.activeCount += 1;
+            if (this.minDispatchGapMs > 0) {
+                const now = Date.now();
+                const target = Math.max(now, this.nextDispatchAt);
+                this.nextDispatchAt = target + this.minDispatchGapMs;
+                const waitMs = target - now;
+                if (waitMs > 0) await sleep(waitMs);
+            }
+        }
+
+        release() {
+            this.activeCount = Math.max(0, this.activeCount - 1);
+            while (this.waiters.length && this.activeCount < this.concurrency) {
+                const next = this.waiters.shift();
+                next();
+            }
+        }
+
+        onSuccess() {
+            this.successStreak += 1;
+            if (this.successStreak >= this.growEvery && this.concurrency < this.maxConcurrency) {
+                this.concurrency += 1;
+                this.successStreak = 0;
+                state.adaptiveConcurrency = this.concurrency;
+                while (this.waiters.length && this.activeCount < this.concurrency) {
+                    const next = this.waiters.shift();
+                    next();
+                }
+            }
+        }
+
+        onThrottle() {
+            this.successStreak = 0;
+            this.concurrency = Math.max(this.minConcurrency, Math.floor(this.concurrency / 2));
+            state.adaptiveConcurrency = this.concurrency;
+        }
+    }
+
+    function isBusy() { return Boolean(state.runningPromise || state.queueRunningPromise || state.exportBusy || state.restoring); }
+
+    async function exclusiveTask(operation) {
+        if (typeof navigator === 'undefined' || !navigator.locks?.request) throw new ExporterError('locks_unavailable', '当前浏览器不支持任务锁，请使用新版 Chrome 或 Edge', { pause: true });
+        return navigator.locks.request('sycm-exporter-task', { ifAvailable: true }, lock => {
+            if (!lock) throw new ExporterError('task_locked', '另一标签页正在采集或导出，请等待它结束', { pause: true });
+            return operation();
+        });
+    }
+
+    function detectPageFromSignals(signals, pageText) {
+        const normalizedSignals = Array.isArray(signals) ? signals : [];
+        const active = normalizedSignals.find(signal => signal?.active && PERFORMANCE_PAGES.some(page => page.label === cleanText(signal.label)));
+        if (active) return PERFORMANCE_PAGES.find(page => page.label === cleanText(active.label));
+        const text = cleanText(pageText);
+        const markerMatch = PERFORMANCE_PAGES
+            .map(page => ({ page, count: page.markers.filter(marker => text.includes(marker)).length }))
+            .sort((left, right) => right.count - left.count)[0];
+        return markerMatch?.count ? markerMatch.page : { key: 'unknown', label: '未识别页面', markers: [] };
+    }
+
+    function elementLooksActive(element) {
+        for (let current = element, depth = 0; current && depth < 4; current = current.parentElement, depth += 1) {
+            if (current.getAttribute?.('aria-selected') === 'true' || current.hasAttribute?.('aria-current')) return true;
+            if (current.getAttribute?.('data-active') === 'true') return true;
+            if (/(^|\s)(active|selected|current|checked)(\s|$)/i.test(String(current.className || ''))) return true;
+        }
+        return false;
+    }
+
+    function detectCurrentPerformancePage() {
+        if (typeof document === 'undefined') return { key: 'unknown', label: '未识别页面', markers: [] };
+        const labels = new Set(PERFORMANCE_PAGES.map(page => page.label));
+        const signals = Array.from(document.querySelectorAll('a,button,[role="tab"],div,span'))
+            .map(element => ({ element, label: cleanText(element.textContent) }))
+            .filter(item => labels.has(item.label))
+            .map(item => ({ label: item.label, active: elementLooksActive(item.element) }));
+        return detectPageFromSignals(signals, document.body?.innerText || '');
+    }
+
+    function sanitizeDiagnosticValue(key, value) {
+        if (!value) return '';
+        return /(date|page|size|status|type|sort|order|range|scene|tab)/i.test(key)
+            ? cleanText(value).slice(0, 80)
+            : '[present]';
+    }
+
+    function sanitizeRequestParameters(entries) {
+        const parameters = {};
+        for (const [key, value] of entries || []) parameters[key] = sanitizeDiagnosticValue(key, value);
+        return { parameter_names: Object.keys(parameters).sort(), parameters };
+    }
+
+    function describeRequestBody(body) {
+        if (body == null) return null;
+        try {
+            if (typeof URLSearchParams !== 'undefined' && body instanceof URLSearchParams) {
+                return { type: 'urlencoded', ...sanitizeRequestParameters(body.entries()) };
+            }
+            if (typeof FormData !== 'undefined' && body instanceof FormData) {
+                return { type: 'form_data', ...sanitizeRequestParameters(Array.from(body.entries()).map(([key, value]) => [key, typeof value === 'string' ? value : '[file]'])) };
+            }
+            if (typeof body === 'string') {
+                const text = body.trim();
+                if (!text) return { type: 'empty' };
+                if (text.startsWith('{')) {
+                    const parsed = JSON.parse(text);
+                    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return { type: 'json', ...sanitizeRequestParameters(Object.entries(parsed)) };
+                }
+                return { type: 'text_or_urlencoded', ...sanitizeRequestParameters(new URLSearchParams(text).entries()) };
+            }
+        } catch (_) { /* shape only */ }
+        return { type: Object.prototype.toString.call(body).slice(8, -1).toLowerCase() };
+    }
+
+    function recordObservedRequest(method, rawUrl, body) {
+        try {
+            const url = new URL(rawUrl, location.href);
+            if (!isAllowedRequestUrl(url, location.origin)) return null;
+            const query = sanitizeRequestParameters(url.searchParams.entries());
+            const record = {
+                sequence: state.observedRequests.length,
+                startedAt: typeof performance !== 'undefined' ? performance.now() : 0,
+                method: cleanText(method || 'GET').toUpperCase(),
+                origin: url.origin,
+                same_origin: url.origin === location.origin,
+                pathname: url.pathname,
+                query,
+                body: describeRequestBody(body),
+                http_status: null,
+                response_schema: null
+            };
+            Object.defineProperty(record, '_rawUrl', { value: url.toString(), enumerable: false });
+            state.observedRequests.push(record);
+            if (state.observedRequests.length > 100) state.observedRequests.shift();
+            return record;
+        } catch (_) {
+            return null;
+        }
+    }
+
+    function installNetworkObserver() {
+        if (state.networkObserverInstalled || typeof window === 'undefined') return;
+        state.networkObserverInstalled = true;
+        if (typeof performance?.setResourceTimingBufferSize === 'function') performance.setResourceTimingBufferSize(2000);
+        if (typeof window.fetch === 'function') {
+            const originalFetch = window.fetch;
+            window.fetch = function observedFetch(input, init) {
+                const rawUrl = typeof input === 'string' || input instanceof URL ? String(input) : input?.url;
+                const method = init?.method || input?.method || 'GET';
+                const record = recordObservedRequest(method, rawUrl, init?.body);
+                const promise = originalFetch.apply(this, arguments);
+                promise.then(response => {
+                    if (!record) return;
+                    record.http_status = response.status;
+                    const contentType = response.headers?.get('content-type') || '';
+                    if (/json/i.test(contentType)) response.clone().json().then(payload => { record.response_schema = describeDiagnosticSchema(payload); }).catch(() => {});
+                }).catch(() => {});
+                return promise;
+            };
+        }
+        if (typeof XMLHttpRequest !== 'undefined') {
+            const originalOpen = XMLHttpRequest.prototype.open;
+            const originalSend = XMLHttpRequest.prototype.send;
+            XMLHttpRequest.prototype.open = function observedOpen(method, url) {
+                this.__sycmObservedMethod = method;
+                this.__sycmObservedUrl = url;
+                return originalOpen.apply(this, arguments);
+            };
+            XMLHttpRequest.prototype.send = function observedSend(body) {
+                const record = recordObservedRequest(this.__sycmObservedMethod, this.__sycmObservedUrl, body);
+                if (record) this.addEventListener('load', () => {
+                    record.http_status = this.status;
+                    try {
+                        const payload = this.responseType === 'json' ? this.response : JSON.parse(this.responseText);
+                        record.response_schema = describeDiagnosticSchema(payload);
+                    } catch (_) { /* non-JSON response */ }
+                }, { once: true });
+                return originalSend.apply(this, arguments);
+            };
+        }
+    }
+
+    function summarizeApiResources(resourceNames, origin) {
+        return (resourceNames || []).map((name, sequence) => {
+            try {
+                const url = new URL(name, origin);
+                if (url.origin !== origin || !url.pathname.startsWith('/csp/api/')) return null;
+                const parameters = {};
+                for (const [key, value] of url.searchParams.entries()) parameters[key] = sanitizeDiagnosticValue(key, value);
+                return { sequence, pathname: url.pathname, parameter_names: Object.keys(parameters).sort(), parameters };
+            } catch (_) {
+                return null;
+            }
+        }).filter(Boolean).slice(-80);
+    }
+
+    function summarizeDataResources(entries, pageOrigin) {
+        return (entries || []).map((entry, sequence) => {
+            try {
+                const initiatorType = cleanText(entry?.initiatorType);
+                if (!['fetch', 'xmlhttprequest'].includes(initiatorType)) return null;
+                const url = new URL(entry.name, pageOrigin);
+                const query = sanitizeRequestParameters(url.searchParams.entries());
+                return {
+                    sequence,
+                    initiator_type: initiatorType,
+                    origin: url.origin,
+                    same_origin: url.origin === pageOrigin,
+                    pathname: url.pathname,
+                    ...query
+                };
+            } catch (_) {
+                return null;
+            }
+        }).filter(Boolean).slice(-100);
+    }
+
+    function currentApiResources() {
+        const resourceNames = typeof performance?.getEntriesByType === 'function'
+            ? performance.getEntriesByType('resource').map(entry => entry.name)
+            : [];
+        return summarizeApiResources(resourceNames, location.origin);
+    }
+
+    function currentDataResources() {
+        const entries = typeof performance?.getEntriesByType === 'function'
+            ? performance.getEntriesByType('resource')
+            : [];
+        return summarizeDataResources(entries, location.origin);
+    }
+
+    function describeDiagnosticSchema(value, depth) {
+        const level = Number(depth || 0);
+        if (level >= 7) return { type: 'truncated' };
+        if (value === null) return { type: 'null' };
+        if (Array.isArray(value)) {
+            return {
+                type: 'array',
+                length: value.length,
+                item: value.length ? describeDiagnosticSchema(value[0], level + 1) : null
+            };
+        }
+        if (typeof value === 'object') {
+            const fields = {};
+            for (const key of Object.keys(value).sort()) fields[key] = describeDiagnosticSchema(value[key], level + 1);
+            return { type: 'object', fields };
+        }
+        if (typeof value === 'string') {
+            let format = 'text';
+            if (!value) format = 'empty';
+            else if (/^https?:\/\//i.test(value) || /^\/\//.test(value)) format = 'url';
+            else if (/^20\d{2}[-/]?\d{2}[-/]?\d{2}(?:[ T]\d{2}:\d{2})?/.test(value)) format = 'date_or_time';
+            else if (/^\d{5,}$/.test(value)) format = 'numeric_identifier';
+            return { type: 'string', format, length: value.length };
+        }
+        return { type: typeof value };
+    }
+
+    function latestResourceUrlForPath(pathname) {
+        if (!pathname || typeof performance === 'undefined' || typeof performance.getEntriesByType !== 'function') return null;
+        const resource = performance.getEntriesByType('resource').filter(entry => {
+            try { const url = new URL(entry.name, location.href); return url.origin === location.origin && url.pathname === pathname; }
+            catch (_) { return false; }
+        }).sort((a, b) => a.startTime - b.startTime).pop();
+        const observed = [...state.observedRequests].reverse().find(record => record.pathname === pathname && record.method === 'GET' && record._rawUrl);
+        if (observed && (!resource || observed.startedAt > resource.startTime)) return new URL(observed._rawUrl, location.href);
+        return resource ? new URL(resource.name, location.href) : (observed ? new URL(observed._rawUrl, location.href) : null);
+    }
+
+    async function probeCurrentPageSchema(currentPage) {
+        const pathname = DIAGNOSTIC_LIST_PATHS[currentPage?.key];
+        if (!pathname) return { status: 'unsupported_page_probe' };
+        const url = latestResourceUrlForPath(pathname);
+        if (!url) return { status: 'request_not_found', pathname };
+        let response;
+        try {
+            response = await (nativeFetch || fetch)(url.toString(), {
+                method: 'GET',
+                credentials: 'include',
+                headers: { Accept: 'application/json' }
+            });
+        } catch (error) {
+            return { status: 'network_error', pathname, error: cleanText(error.message) };
+        }
+        let payload;
+        try {
+            payload = await response.json();
+        } catch (_) {
+            return { status: 'non_json_response', pathname, http_status: response.status };
+        }
+        return {
+            status: response.ok ? 'ok' : 'http_error',
+            pathname,
+            http_status: response.status,
+            parameter_names: Array.from(url.searchParams.keys()).sort(),
+            response_schema: describeDiagnosticSchema(payload)
+        };
+    }
+
+    function queryFromUrl(pageKey, resource) {
+        const adapter = PAGE_ADAPTERS[pageKey];
+        const label = PERFORMANCE_PAGES.find(page => page.key === pageKey)?.label || '绩效明细';
+        if (!adapter) throw new ExporterError('unsupported_page', `${label}尚未配置正式查询适配`);
+        if (!resource) throw new ExporterError('query_not_found', `未检测到${label}查询。请让页面完成一次查询后重试。`);
+        const url = new URL(resource.toString(), location.href);
+        const requestToken = url.searchParams.get('token') || '';
+        for (const name of ['_', 'token', adapter.pageParam, 'pageSize']) url.searchParams.delete(name);
+        const startDate = normalizeDate(url.searchParams.get('startDate'));
+        const endDate = normalizeDate(url.searchParams.get('endDate'));
+        if (!startDate || !endDate) throw new ExporterError('invalid_query', `当前${label}请求缺少有效开始或结束日期`);
+        const sortedParams = Array.from(url.searchParams.entries()).sort(([a], [b]) => compareAsc(a, b));
+        const signature = `${url.pathname}?${new URLSearchParams(sortedParams).toString()}`;
+        return { pageKey, source: adapter.source, requestToken, path: url.pathname,
+            params: Object.fromEntries(url.searchParams.entries()), signature, startDate, endDate,
+            batchId: `sycm_batch_${stableHash(signature)}` };
+    }
+
+    function detectExportQuery(pageKey) {
+        const adapter = PAGE_ADAPTERS[pageKey];
+        if (!adapter) throw new ExporterError('unsupported_page', '当前明细页面尚未适配');
+        return queryFromUrl(pageKey, latestResourceUrlForPath(adapter.path));
+    }
+
+    // Preserve the existing diagnostic/test entry points.
+    function detectCurrentQuery() { return detectExportQuery('product'); }
+    function detectPerformanceQuery(pageKey) { return detectExportQuery(pageKey); }
+    function detectLostQuery() { return detectExportQuery('lost'); }
+
+    function sortQueueQueries(queries) {
+        return [...(queries || [])].sort((left, right) => {
+            const leftPriority = QUEUE_PAGE_PRIORITY.indexOf(left.pageKey);
+            const rightPriority = QUEUE_PAGE_PRIORITY.indexOf(right.pageKey);
+            return (leftPriority < 0 ? 999 : leftPriority) - (rightPriority < 0 ? 999 : rightPriority);
+        });
+    }
+
+    function scopeQuery(query, rawRows) {
+        const sellers = unique(rawRows.map(row => cleanText(row.sellerId)));
+        if (sellers.length > 1) throw new ExporterError('mixed_shop', '同一查询返回多个店铺标识，已停止以避免混店', { pause: true });
+        const sellerId = sellers[0] || '';
+        if (query.shopId && sellerId && query.shopId !== sellerId) throw new ExporterError('shop_changed', '当前登录店铺与队列任务不一致，请切回原店铺', { pause: true });
+        const shopId = sellerId || query.shopId || 'unverified';
+        return { ...query, params: { ...query.params }, shopId, shopVerified: Boolean(sellerId), batchId: `sycm_batch_${stableHash(`${query.signature}\u001f${shopId}`)}` };
+    }
+
+    function savedQuery(query) {
+        const params = Object.fromEntries(Object.entries(query.params || {}).filter(([key]) => !/token|cookie|authorization|secret/i.test(key)));
+        return { pageKey: query.pageKey, source: query.source, path: query.path, params, signature: query.signature,
+            startDate: query.startDate, endDate: query.endDate, shopId: query.shopId || '', batchId: query.batchId,
+            status: ['complete', 'incomplete'].includes(query.status) ? query.status : 'queued' };
+    }
+
+    async function persistQueue() { await dbPut('settings', { id: 'queue', queries: state.queryQueue.map(savedQuery) }); }
+
+    async function restoreQueue() {
+        if (state.restored || state.restoring) return;
+        state.restoring = true;
+        renderControls();
+        try {
+            const saved = await dbGet('settings', 'queue');
+            if (saved?.queries) state.queryQueue = saved.queries.filter(query => PAGE_ADAPTERS[query.pageKey] && query.path === PAGE_ADAPTERS[query.pageKey].path).map(savedQuery);
+            state.restored = true;
+        } finally { state.restoring = false; renderQueue(); renderControls(); }
+    }
+
+    function calculateWorkerCount(total, adaptiveConcurrency, maximum) {
+        return Math.max(0, Math.min(Number(total) || 0, Number(adaptiveConcurrency) || 1, Number(maximum) || 1));
+    }
+
+    function shouldVerifyInitialEmptyChats(pageKey) {
+        return !['product', 'transaction'].includes(pageKey);
+    }
+
+    function buildListUrl(query, page, pageSize) {
+        const adapter = PAGE_ADAPTERS[query.pageKey];
+        const size = Number(pageSize) || detectedListPageSizes.get(query.pageKey) || adapter?.defaultPageSize || 10;
+        const url = new URL(query.path || LIST_PATH, location.origin);
+        for (const [key, value] of Object.entries(query.params)) url.searchParams.set(key, value);
+        if (query.requestToken) url.searchParams.set('token', query.requestToken);
+        url.searchParams.set(adapter?.pageParam || 'page', String(page));
+        url.searchParams.set('pageSize', String(size));
+        return url;
+    }
+
+    function buildDetailUrl(dataId, pageNo, requestToken) {
+        const url = new URL(DETAIL_PATH, location.origin);
+        url.searchParams.set('dataId', dataId);
+        url.searchParams.set('dateType', '1');
+        url.searchParams.set('endDate', '1');
+        url.searchParams.set('dateRange', '1');
+        url.searchParams.set('startDate', '1');
+        url.searchParams.set('pageNo', String(pageNo));
+        if (requestToken) url.searchParams.set('token', requestToken);
+        return url;
+    }
+
+    function isAllowedRequestUrl(url, origin) {
+        const parsed = url instanceof URL ? url : new URL(url, origin);
+        return parsed.origin === origin && [DETAIL_PATH, ...Object.values(PAGE_ADAPTERS).map(adapter => adapter.path)].includes(parsed.pathname);
+    }
+
+    function assertAllowedUrl(url) {
+        const parsed = url instanceof URL ? url : new URL(url, location.origin);
+        if (!isAllowedRequestUrl(parsed, location.origin)) {
+            throw new ExporterError('blocked_url', `已阻止非白名单请求：${parsed.pathname}`, { pause: true });
+        }
+        return parsed;
+    }
+
+    function validateHttpStatus(status) {
+        if ([401, 403].includes(status)) throw new ExporterError('auth_required', `登录或权限失效（HTTP ${status}）`, { pause: true });
+        if (status === 429) throw new ExporterError('rate_limited', '接口请求过于频繁（HTTP 429）', { pause: true });
+        if (status < 200 || status >= 300) throw new ExporterError('http_error', `接口返回 HTTP ${status}`);
+    }
+
+    function validateApiPayload(payload) {
+        if (!payload || typeof payload !== 'object') throw new ExporterError('schema_changed', '接口 JSON 不是对象', { pause: true });
+        const acceptedCode = payload.code === 0 || payload.code === 200;
+        if (!acceptedCode || payload.success === false) {
+            throw new ExporterError('api_error', `接口错误：${cleanText(payload.message) || `code=${payload.code}`}`, { pause: true, details: { code: payload.code } });
+        }
+        return payload;
+    }
+
+    async function fetchJson(url) {
+        const allowed = assertAllowedUrl(url);
+        if (state.fatalError) throw state.fatalError;
+        if (state.stopRequested) throw new ExporterError('stopped', '用户已停止任务', { pause: true });
+        const controller = new AbortController();
+        state.requestControllers.add(controller);
+        let timedOut = false;
+        const timer = setTimeout(() => { timedOut = true; controller.abort(); }, 30000);
+        try {
+            // Use captured nativeFetch to bypass our own window.fetch diagnostic hook.
+            const response = await (nativeFetch || fetch)(allowed.toString(), {
+                method: 'GET',
+                credentials: 'include',
+                signal: controller.signal,
+                headers: { Accept: 'application/json' }
+            });
+            validateHttpStatus(response.status);
+            let payload;
+            try { payload = await response.json(); }
+            catch (error) {
+                if (controller.signal.aborted) throw error;
+                throw new ExporterError('non_json_response', '接口没有返回 JSON，可能已跳转登录或出现安全验证', { pause: true });
+            }
+            return validateApiPayload(payload);
+        } catch (error) {
+            if (state.fatalError) throw state.fatalError;
+            if (state.stopRequested) throw new ExporterError('stopped', '用户已停止任务', { pause: true });
+            if (timedOut) throw new ExporterError('request_timeout', '请求超过30秒，将有限重试');
+            if (error instanceof ExporterError) throw error;
+            throw new ExporterError('network_error', `网络请求失败：${error.message}`);
+        } finally { clearTimeout(timer); state.requestControllers.delete(controller); }
+    }
+
+    // Auto-probe largest supported pageSize for a list endpoint (starts from 200 and gracefully falls back on code=400).
+    async function fetchFirstListPageWithAutoPageSize(query) {
+        const adapter = PAGE_ADAPTERS[query.pageKey];
+        const cached = detectedListPageSizes.get(query.pageKey);
+        const candidates = cached
+            ? [cached, ...LIST_PAGE_SIZE_CANDIDATES.filter(s => s < cached)]
+            : LIST_PAGE_SIZE_CANDIDATES.filter(s => s <= (adapter?.defaultPageSize || 200));
+        let lastError = null;
+        for (const pageSize of candidates) {
+            try {
+                const payload = await withRetries(() => fetchJson(buildListUrl(query, 1, pageSize)));
+                const rows = payload?.data?.[adapter.rowsField];
+                const count = Number(payload?.data?.[adapter.countField]);
+                if (Array.isArray(rows) && Number.isFinite(count)) {
+                    const effectiveSize = count > rows.length && rows.length > 0 ? rows.length : pageSize;
+                    detectedListPageSizes.set(query.pageKey, effectiveSize);
+                    return { payload, pageSize: effectiveSize };
+                }
+            } catch (error) {
+                lastError = error;
+                // Only fall back to smaller pageSize when backend rejects the requested size (e.g. code=400)
+                if (error.code === 'api_error' && (error.details?.code === 400 || pageSize > 10)) continue;
+                throw error;
+            }
+        }
+        throw lastError || new ExporterError('schema_changed', '列表字段已变化', { pause: true });
+    }
+
+    async function withRetries(operation) {
+        let lastError;
+        for (let attempt = 1; attempt <= state.config.maxRetries; attempt += 1) {
+            try {
+                return await operation(attempt);
+            } catch (error) {
+                lastError = error;
+                if (error.pause || attempt >= state.config.maxRetries) throw error;
+                await cancellableDelay(state.config.retryBaseMs * attempt);
+            }
+        }
+        throw lastError;
+    }
+
+    async function cancellableDelay(ms) {
+        if (ms <= 0) {
+            await stopAtSafePoint();
+            return;
+        }
+        const until = Date.now() + ms;
+        while (Date.now() < until) {
+            await stopAtSafePoint();
+            const remaining = until - Date.now();
+            if (remaining <= 0) break;
+            await sleep(Math.min(250, remaining));
+        }
+    }
+
+    async function stopAtSafePoint() {
+        if (state.stopRequested) throw new ExporterError('stopped', '用户已停止任务');
+        while (state.pauseRequested) {
+            state.phase = 'paused';
+            setStatus('已暂停；点击“继续采集”恢复，或点击“停止”保存已采集结果。');
+            renderControls();
+            await sleep(300);
+            if (state.stopRequested) throw new ExporterError('stopped', '用户已停止任务');
+        }
+        if (state.phase === 'paused') state.phase = 'running';
+    }
+
+    async function fetchAllConsultations(query, batch, firstPayload, pageSize) {
+        const adapter = PAGE_ADAPTERS[query.pageKey];
+        const pageLabel = PERFORMANCE_PAGES.find(page => page.key === query.pageKey)?.label || '绩效明细';
+        let recheckRound = 0;
+        let fetchedPagesCount = 0;
+        const fetchPage = async page => {
+            await stopAtSafePoint();
+            const payload = page === 1 && firstPayload ? firstPayload : await withRetries(() => fetchJson(buildListUrl(query, page, pageSize)));
+            if (page === 1 && firstPayload) firstPayload = null;
+            const rows = payload?.data?.[adapter.rowsField];
+            const count = payload?.data?.[adapter.countField];
+            if (!Array.isArray(rows) || !Number.isFinite(Number(count))) {
+                throw new ExporterError('schema_changed', `${pageLabel}接口字段已变化`, { pause: true });
+            }
+            if (rows.some(row => row.sellerId && cleanText(row.sellerId) !== query.shopId)) throw new ExporterError('shop_changed', '读取途中店铺标识变化，已停止', { pause: true });
+            fetchedPagesCount += 1;
+            const totalEst = Math.max(1, Math.ceil(Number(count) / Math.max(1, pageSize || rows.length || 10)));
+            setStatus(recheckRound
+                ? `明细冲突复查 ${recheckRound}/2：第 ${page} 页…`
+                : `读取${pageLabel}（每页 ${pageSize || rows.length} 条）：已完成 ${Math.min(fetchedPagesCount, totalEst)}/${totalEst} 页…`);
+            return { rows, count };
+        };
+        {
+            let checkpoint = batch.product_list_checkpoint;
+            if (!checkpoint && batch.list_checkpoint_meta) {
+                const pages = (await dbGetByBatch('list_pages', batch.id)).filter(page => page.page <= batch.list_checkpoint_meta.page_count).sort((a, b) => a.page - b.page);
+                if (pages.length === batch.list_checkpoint_meta.page_count) checkpoint = { ...batch.list_checkpoint_meta, pages: pages.map(page => page.rows) };
+            }
+            let persistedPages = batch.product_list_checkpoint ? [] : (checkpoint?.pages || []).slice();
+            return collectProductPages(fetchPage, {
+                batchId: batch.id,
+                normalizeRow: query.pageKey === 'product' ? normalizeConsultation : (row, batchId) => normalizePerformanceRecord(row, batchId, query.pageKey),
+                checkpoint: state.forceRefresh ? null : checkpoint,
+                maxPages: state.config.maxPages,
+                concurrency: state.config.listConcurrency,
+                checkpointEvery: 5,
+                onCheckpoint: async cp => {
+                    const changed = cp.pages.flatMap((rows, index) => !rows || persistedPages[index] === rows ? [] : [{ id: `${batch.id}|${index + 1}`, batch_id: batch.id, page: index + 1, rows }]);
+                    batch.list_checkpoint_meta = { version: 1, expectedCount: cp.expectedCount, page_count: cp.pages.filter(Boolean).length, invalidated: Boolean(cp.invalidated) };
+                    delete batch.product_list_checkpoint;
+                    batch.platform_record_count = cp.expectedCount;
+                    batch.list_audit = cp.audit;
+                    await dbWrite({ batches: [batch], list_pages: changed });
+                    persistedPages = cp.pages.slice();
+                },
+                onRecheck: (page, round) => { recheckRound = round; }
+            });
+        }
+    }
+
+    async function fetchAllMessages(dataId, query, pacer) {
+        return collectPaginatedRows(async pageNo => {
+            await stopAtSafePoint();
+            if (pacer) await pacer.acquire();
+            try {
+                const payload = await withRetries(() => fetchJson(buildDetailUrl(dataId, pageNo, query.requestToken)));
+                if (!payload?.data || !Array.isArray(payload.data.dataSource)) throw new ExporterError('schema_changed', '聊天明细接口字段已变化', { pause: true });
+                if (pacer) pacer.onSuccess();
+                return { rows: payload.data.dataSource, count: payload.data.count };
+            } catch (error) {
+                if (pacer && ['rate_limited', 'request_timeout', 'http_error', 'network_error'].includes(error.code)) {
+                    pacer.onThrottle();
+                }
+                throw error;
+            } finally {
+                if (pacer) pacer.release();
+            }
+        }, { maxPages: 1000, concurrency: state.config.detailPageConcurrency });
+    }
+
+    function canonicalCacheMessages(messages) {
+        return (messages || []).map(({ id, batch_id, query_date, query_start_date, query_end_date, ...message }) => message);
+    }
+
+    function materializeCacheMessages(cache, batch) {
+        return (cache.messages || []).map(message => ({
+            ...message,
+            id: buildBatchMessageId(batch.id, message.chat_key || cache.chat_key, message.global_message_id),
+            batch_id: batch.id,
+            query_date: batch.query_start_date === batch.query_end_date ? batch.query_start_date : '',
+            query_start_date: batch.query_start_date,
+            query_end_date: batch.query_end_date
+        }));
+    }
+
+    async function ensureLegacyCacheCheck() {
+        if (state.legacyCacheChecked) return;
+        const flag = await dbGet('settings', 'v2_legacy_cache_checked').catch(() => null);
+        if (flag?.done) {
+            state.legacyCacheChecked = true;
+            state.hasLegacyUnbackfilledSessions = false;
+            return;
+        }
+        const [sessCount, cacheCount] = await Promise.all([dbCount('sessions'), dbCount('chat_cache')]);
+        // Only fall back to legacy sessions/messages index scan if sessions exist while chat_cache is empty (1.6.x upgrade case).
+        state.hasLegacyUnbackfilledSessions = sessCount > 0 && cacheCount === 0;
+        state.legacyCacheChecked = true;
+        if (!state.hasLegacyUnbackfilledSessions) {
+            await dbPut('settings', { id: 'v2_legacy_cache_checked', done: true }).catch(() => {});
+        }
+    }
+
+    async function loadSharedChatCache(chatKey, dataId, prefetchedCacheMap) {
+        const direct = prefetchedCacheMap ? prefetchedCacheMap.get(chatKey) : await dbGet('chat_cache', chatKey);
+        if (cacheReusable(direct, dataId, Date.now(), state.forceRefresh)) return direct;
+        if (!state.hasLegacyUnbackfilledSessions) return null;
+        const priorSessions = (await dbGetByIndex('sessions', 'chat_key', chatKey))
+            .filter(session => session.data_id === dataId && TERMINAL_SESSION_STATUSES.has(session.status))
+            .sort((left, right) => compareAsc(cleanText(right.captured_at), cleanText(left.captured_at)));
+        if (!priorSessions.length) return null;
+        const priorMessages = await dbGetByIndex('messages', 'chat_key', chatKey);
+        for (const session of priorSessions) {
+            const messages = priorMessages.filter(message => message.batch_id === session.batch_id);
+            const cache = cacheFromSession(session, messages);
+            if (!cacheReusable(cache, dataId, Date.now(), state.forceRefresh)) continue;
+            await dbPut('chat_cache', cache);
+            return cache;
+        }
+        return null;
+    }
+
+    function cacheFromSession(session, messages) {
+        return {
+            chat_key: session.chat_key,
+            data_id: session.data_id,
+            status: session.status,
+            buyer_raw: session.buyer_raw || '',
+            source_message_count: session.source_message_count,
+            message_count: Number(session.message_count || 0),
+            buyer_message_count: Number(session.buyer_message_count || 0),
+            seller_message_count: Number(session.seller_message_count || 0),
+            first_message_time: session.first_message_time || '',
+            last_message_time: session.last_message_time || '',
+            messages: canonicalCacheMessages(messages),
+            cached_at: session.source_captured_at || session.captured_at,
+            source_captured_at: session.source_captured_at || session.captured_at,
+            parser_version: session.parser_version,
+            app_version: session.app_version,
+            source_batch_id: session.cache_source_batch_id || session.batch_id
+        };
+    }
+
+    function cacheReusable(cache, dataId, now = Date.now(), force = false) {
+        if (force || !cache || cache.data_id !== dataId || !TERMINAL_SESSION_STATUSES.has(cache.status)) return false;
+        const versionOk = cache.parser_version === PARSER_VERSION || (!cache.parser_version && /^1\.6\.[345]-internal$/.test(cache.app_version || ''));
+        if (!versionOk || !Number.isInteger(cache.source_message_count) || cache.message_count !== cache.source_message_count || cache.messages?.length !== cache.message_count) return false;
+        if (cache.status === 'empty' && cache.message_count !== 0) return false;
+        const captured = Date.parse(cache.source_captured_at || cache.cached_at);
+        const day = normalizeDate(dataId.split('_')[0]);
+        const recent = !day || now - Date.parse(`${day}T23:59:59+08:00`) < 3 * 86400000;
+        // Historical chats (>3 days ago) are immutable; keep cached for 30 days unless forceRefresh is checked.
+        const ttl = cache.status === 'empty' ? 15 * 60000 : recent ? 30 * 60000 : 30 * 86400000;
+        return Number.isFinite(captured) && now >= captured && now - captured <= ttl;
+    }
+
+    async function processSession(batch, group, retryFailed, query, runtime) {
+        const first = group[0];
+        const sessionId = `${batch.id}|${first.chat_key}`;
+        const existing = runtime.existingSessionsMap.get(first.chat_key);
+        if (existing?.status === 'failed' && !retryFailed) return existing;
+        const base = {
+            id: sessionId,
+            batch_id: batch.id,
+            source: 'sycm',
+            data_id: first.data_id,
+            chat_key: first.chat_key,
+            consultation_date: first.consultation_date,
+            buyer_masked: first.buyer_masked,
+            buyer_raw: existing?.buyer_raw || '',
+            buyer_anonymous: first.buyer_anonymous,
+            seller_id: first.seller_id,
+            staff_account_id: first.staff_account_id,
+            staff_account_name: first.staff_account_name,
+            staff_display_name: first.staff_display_name,
+            associated_product_count: new Set(group.map(row => row.product_id).filter(Boolean)).size,
+            associated_product_ids: unique(group.map(row => row.product_id)),
+            status: 'processing',
+            message_count: 0,
+            buyer_message_count: 0,
+            seller_message_count: 0,
+            first_message_time: '',
+            last_message_time: '',
+            retry_count: Number(existing?.retry_count || 0) + 1,
+            failure_reason: '',
+            captured_at: '',
+            cache_hit: false
+        };
+
+        const cache = await loadSharedChatCache(first.chat_key, first.data_id, runtime.prefetchedCacheMap);
+        const priorMsgIds = runtime.existingMsgIdsByChat.get(first.chat_key) || [];
+        if (cache) {
+            const messages = materializeCacheMessages(cache, batch);
+            const cachedSession = {
+                ...base,
+                buyer_raw: cache.buyer_raw,
+                status: cache.status,
+                source_message_count: cache.source_message_count,
+                message_count: cache.message_count,
+                buyer_message_count: cache.buyer_message_count,
+                seller_message_count: cache.seller_message_count,
+                first_message_time: cache.first_message_time,
+                last_message_time: cache.last_message_time,
+                retry_count: Number(existing?.retry_count || 0),
+                captured_at: new Date().toISOString(),
+                source_captured_at: cache.source_captured_at || cache.cached_at,
+                parser_version: PARSER_VERSION,
+                app_version: APP_VERSION,
+                cache_hit: true,
+                cache_source_batch_id: cache.source_batch_id || ''
+            };
+            const consultations = group.map(row => ({ ...row, buyer_raw: cachedSession.buyer_raw, capture_status: cachedSession.status, failure_reason: '', captured_at: cachedSession.captured_at }));
+            await runtime.writeBuffer.enqueue({
+                session: cachedSession,
+                messages,
+                consultations,
+                deleteMessageIds: priorMsgIds
+            });
+            runtime.existingMsgIdsByChat.set(first.chat_key, messages.map(m => m.id));
+            return { ...cachedSession, network_requested: false };
+        }
+
+        // No redundant 'processing' IDB write before network call.
+        try {
+            const result = await fetchAllMessages(first.data_id, query, runtime.pacer);
+            const firstMessage = result.rows[0] || {};
+            const sellerContext = {
+                sellerNick: cleanText(firstMessage.sellerNick),
+                accountNick: cleanText(firstMessage.accountNick || first.staff_account_name),
+                staffDisplayName: first.staff_display_name,
+                sellerDisplayName: first.staff_display_name
+            };
+            const buyerRaw = inferBuyerRaw(result.rows, sellerContext);
+            const context = {
+                ...sellerContext,
+                batchId: batch.id,
+                dataId: first.data_id,
+                chatKey: first.chat_key,
+                buyerRaw,
+                buyerMasked: first.buyer_masked,
+                buyerAnonymous: first.buyer_anonymous,
+                accountId: first.staff_account_id,
+                sellerId: first.seller_id,
+                queryStartDate: batch.query_start_date,
+                queryEndDate: batch.query_end_date
+            };
+            const normalized = result.rows.map(row => normalizeMessage(row, context));
+            const deduped = Array.from(new Map(normalized.map(message => [message.global_message_id, message])).values());
+            const timestamps = deduped.map(message => message.timestamp).filter(Boolean).sort(compareAsc);
+            const nowIso = new Date().toISOString();
+            const session = {
+                ...base,
+                buyer_raw: buyerRaw,
+                status: deduped.length ? 'success' : 'empty',
+                source_message_count: result.expectedCount,
+                message_count: deduped.length,
+                duplicate_message_count: normalized.length - deduped.length,
+                buyer_message_count: deduped.filter(message => message.sender_role === 'buyer').length,
+                seller_message_count: deduped.filter(message => message.sender_role === 'seller').length,
+                first_message_time: timestamps[0] || '',
+                last_message_time: timestamps[timestamps.length - 1] || '',
+                captured_at: nowIso,
+                source_captured_at: nowIso,
+                parser_version: PARSER_VERSION,
+                app_version: APP_VERSION
+            };
+            if (session.message_count !== result.expectedCount) throw new ExporterError('message_count_mismatch', `聊天声明 ${result.expectedCount} 条，去重后保存 ${session.message_count} 条`, { pause: true });
+            const consultations = group.map(row => ({ ...row, buyer_raw: session.buyer_raw, capture_status: session.status, failure_reason: '', captured_at: session.captured_at }));
+            const cacheEntry = cacheFromSession(session, deduped);
+            await runtime.writeBuffer.enqueue({
+                session,
+                messages: deduped,
+                consultations,
+                cache: cacheEntry,
+                deleteMessageIds: priorMsgIds
+            });
+            runtime.existingMsgIdsByChat.set(first.chat_key, deduped.map(m => m.id));
+            return { ...session, network_requested: true };
+        } catch (error) {
+            if (error.code === 'stopped') {
+                const pending = { ...base, status: 'pending', failure_reason: '', captured_at: new Date().toISOString() };
+                await runtime.writeBuffer.enqueue({
+                    session: pending,
+                    consultations: group.map(row => ({ ...row, capture_status: 'pending', failure_reason: '' }))
+                });
+                throw error;
+            }
+            const failed = {
+                ...base,
+                status: 'failed',
+                failure_reason: `${error.code || 'error'}: ${error.message}`,
+                captured_at: new Date().toISOString()
+            };
+            await runtime.writeBuffer.enqueue({
+                session: failed,
+                consultations: group.map(row => ({ ...row, capture_status: 'failed', failure_reason: failed.failure_reason }))
+            });
+            error.chatRecorded = true;
+            throw error;
+        }
+    }
+
+    async function runExport(retryFailed, explicitQuery) {
+        if (state.runningPromise) return state.runningPromise;
+        if (state.exportBusy || state.restoring) throw new ExporterError('busy', '当前正在导出或恢复队列');
+        state.pauseRequested = false;
+        state.stopRequested = false;
+        state.fatalError = null;
+        state.phase = 'running';
+        state.lastError = '';
+        state.forceRefresh = Boolean(state.modal?.querySelector('[data-role="force-refresh"]')?.checked);
+        let activeBatchId = '';
+        state.runningPromise = exclusiveTask(async () => {
+            const pageKey = explicitQuery?.pageKey || state.currentPage?.key || detectCurrentPerformancePage().key;
+            const selected = explicitQuery || state.currentQuery || detectExportQuery(pageKey);
+            const pendingQuery = { ...selected, params: { ...selected.params } };
+            pendingQuery.requestToken = latestResourceUrlForPath(pendingQuery.path)?.searchParams.get('token') || pendingQuery.requestToken || '';
+            setStatus('正在核对店铺与接口最佳分页…');
+            const { payload: firstPayload, pageSize } = await fetchFirstListPageWithAutoPageSize(pendingQuery);
+            const firstRows = firstPayload?.data?.[PAGE_ADAPTERS[pageKey].rowsField];
+            if (!Array.isArray(firstRows)) throw new ExporterError('schema_changed', '列表字段已变化', { pause: true });
+            const query = scopeQuery(pendingQuery, firstRows);
+            Object.freeze(query.params);
+            Object.freeze(query);
+            state.runningQuery = query;
+            activeBatchId = query.batchId;
+            if (explicitQuery) { Object.assign(explicitQuery, savedQuery(query), { status: 'running' }); await persistQueue(); }
+            state.currentPage = PERFORMANCE_PAGES.find(page => page.key === query.pageKey) || state.currentPage;
+            state.currentQuery = query;
+            state.currentBatchId = query.batchId;
+            renderQuery(query);
+            let batch = await dbGet('batches', query.batchId);
+            const resumeFailed = true;
+            batch = {
+                ...(batch || {}),
+                id: query.batchId,
+                source: query.source,
+                page_key: query.pageKey,
+                app_version: APP_VERSION,
+                schema_version: DATA_SCHEMA_VERSION,
+                query_signature: query.signature,
+                query_params: query.params,
+                query_start_date: query.startDate,
+                query_end_date: query.endDate,
+                shop_id: query.shopId,
+                shop_verified: query.shopVerified,
+                status: 'running',
+                started_at: batch?.started_at || new Date().toISOString(),
+                updated_at: new Date().toISOString(),
+                completed_at: '',
+                platform_record_count: Number(batch?.platform_record_count || 0),
+                failure_reason: ''
+            };
+            await dbPut('batches', batch);
+            const listResult = await fetchAllConsultations(query, batch, firstPayload, pageSize);
+            batch.platform_record_count = listResult.expectedCount;
+            batch.updated_at = new Date().toISOString();
+            const normalizedRows = listResult.normalizedRows || listResult.rows.map(row => query.pageKey === 'product'
+                ? normalizeConsultation(row, batch.id)
+                : normalizePerformanceRecord(row, batch.id, query.pageKey));
+            const uniqueRows = Array.from(new Map(normalizedRows.map(row => [row.id, row])).values());
+            if (uniqueRows.length !== listResult.expectedCount && !listResult.audit) throw new ExporterError('duplicate_records', `平台返回 ${listResult.expectedCount} 条，但唯一明细记录为 ${uniqueRows.length} 条`, { pause: true });
+            batch.active_consultation_ids = uniqueRows.map(row => row.id);
+            batch.snapshot_at = new Date().toISOString();
+            await dbWrite({ batches: [batch], consultations: uniqueRows });
+
+            const linkedRecordCount = uniqueRows.filter(row => row.chat_key).length;
+            const silentRecordCount = uniqueRows.filter(row => row.capture_status === 'silent_no_chat').length;
+            if (uniqueRows.length && !linkedRecordCount && !silentRecordCount && query.pageKey !== 'after_sale') {
+                const pageLabel = PERFORMANCE_PAGES.find(page => page.key === query.pageKey)?.label || '绩效明细';
+                throw new ExporterError('chat_key_fields_missing', `${pageLabel}${uniqueRows.length}条记录均缺少聊天关联字段；记录已保存，但聊天采集已暂停`, { pause: true });
+            }
+
+            const groups = new Map();
+            for (const row of uniqueRows) {
+                if (!row.chat_key) continue;
+                let arr = groups.get(row.chat_key);
+                if (!arr) { arr = []; groups.set(row.chat_key, arr); }
+                arr.push(row);
+            }
+            const groupedRows = Array.from(groups.values());
+            const chatKeys = Array.from(groups.keys());
+
+            // Preload existing batch sessions, batch message IDs, and shared chat_cache in bulk (3 IDB transactions total vs ~11,000).
+            setStatus(`预加载本地缓存（${chatKeys.length} 个会话，已跳过 ${silentRecordCount} 条静默单）…`);
+            await ensureLegacyCacheCheck();
+            const [existingSessions, existingBatchMessages, prefetchedCacheMap] = await Promise.all([
+                dbGetByBatch('sessions', batch.id),
+                dbGetByBatch('messages', batch.id),
+                state.forceRefresh ? Promise.resolve(new Map()) : dbGetMany('chat_cache', chatKeys)
+            ]);
+            const existingSessionsMap = new Map(existingSessions.map(s => [s.chat_key, s]));
+            const existingMsgIdsByChat = new Map();
+            for (const m of existingBatchMessages) {
+                let ids = existingMsgIdsByChat.get(m.chat_key);
+                if (!ids) { ids = []; existingMsgIdsByChat.set(m.chat_key, ids); }
+                ids.push(m.id);
+            }
+
+            const pacer = new AdaptivePacer({
+                initialConcurrency: Math.min(state.adaptiveConcurrency, state.config.maxConcurrency),
+                maxConcurrency: state.config.maxConcurrency,
+                minDispatchGapMs: state.config.minDispatchGapMs,
+                growEvery: state.config.aimdGrowEvery
+            });
+            state.adaptiveConcurrency = pacer.concurrency;
+            const writeBuffer = new SessionWriteBuffer();
+            const runtime = { existingSessionsMap, existingMsgIdsByChat, prefetchedCacheMap, pacer, writeBuffer };
+
+            let nextIndex = 0;
+            let completedCount = 0;
+            let cacheHitCount = 0;
+            let successfulChatCount = 0;
+            let initialEmptyChatCount = 0;
+            let fatalError = null;
+            let lastUiUpdate = 0;
+            state.progress = { total: groups.size, completed: 0, success: 0, empty: 0, failed: 0, messages: 0, cache: 0, silent: silentRecordCount, records: uniqueRows.length, expected: listResult.expectedCount };
+            renderProgress();
+
+            const worker = async () => {
+                while (!fatalError) {
+                    await stopAtSafePoint();
+                    const groupIndex = nextIndex;
+                    nextIndex += 1;
+                    if (groupIndex >= groupedRows.length) return;
+                    const group = groupedRows[groupIndex];
+                    try {
+                        const session = await processSession(batch, group, resumeFailed, query, runtime);
+                        if (session?.status === 'success') state.progress.success += 1;
+                        if (session?.status === 'empty') state.progress.empty += 1;
+                        if (session?.status === 'failed') state.progress.failed += 1;
+                        state.progress.messages += session?.message_count || 0;
+                        if (session?.cache_hit) cacheHitCount += 1;
+                        if (session?.status === 'success') successfulChatCount += 1;
+                        if (session?.status === 'empty' && successfulChatCount === 0) initialEmptyChatCount += 1;
+                        if (shouldVerifyInitialEmptyChats(query.pageKey) && initialEmptyChatCount >= 3 && successfulChatCount === 0) {
+                            throw new ExporterError('chat_key_unverified', `连续3条${PERFORMANCE_PAGES.find(page => page.key === query.pageKey)?.label || '绩效'}记录均返回空聊天，关联键可能不匹配，已自动暂停`, { pause: true });
+                        }
+                    } catch (error) {
+                        if (error.pause || error.code === 'stopped' || !error.chatRecorded) {
+                            fatalError = error;
+                            state.fatalError = error;
+                            for (const controller of state.requestControllers) controller.abort();
+                            throw error;
+                        }
+                        state.progress.failed += 1;
+                    }
+                    completedCount += 1;
+                    state.progress.completed = completedCount;
+                    state.progress.cache = cacheHitCount;
+                    const now = Date.now();
+                    if (now - lastUiUpdate >= 120 || completedCount === groups.size) {
+                        lastUiUpdate = now;
+                        setStatus(`采集聊天 ${completedCount}/${groups.size} ｜ 缓存命中 ${cacheHitCount} ｜ 并发 ${pacer.concurrency}${batch.list_audit?.unresolved_groups ? ' ｜ 明细存在冲突，本批暂不完整' : ''}`);
+                        renderProgress();
+                    }
+                }
+            };
+
+            const workerCount = calculateWorkerCount(groupedRows.length, state.config.maxConcurrency, state.config.maxConcurrency);
+            const workerResults = await Promise.allSettled(Array.from({ length: workerCount }, () => worker()));
+            await writeBuffer.flush();
+            if (fatalError) throw fatalError;
+            const rejectedWorker = workerResults.find(result => result.status === 'rejected');
+            if (rejectedWorker) throw rejectedWorker.reason;
+
+            const { consultations, sessions, messages } = await readSnapshot(batch.id);
+            const summary = summarizeCompleteness(batch, consultations, sessions, messages);
+            const listWarning = summary.list_conflict_count ? `已采集可识别会话；明细仍有 ${summary.list_conflict_count} 组冲突，保存 ${consultations.length}/${batch.platform_record_count} 条。本批不完整，可下载现有数据及诊断。` : '';
+            batch.status = summary.complete ? 'complete' : 'incomplete';
+            batch.failure_reason = listWarning || (!summary.complete ? `失败${summary.failed_count}，未处理${summary.unprocessed_count}，消息异常${summary.message_mismatch_count}${batch.shop_verified ? '' : '，店铺未确认'}` : '');
+            batch.completed_at = summary.complete ? new Date().toISOString() : '';
+            batch.updated_at = new Date().toISOString();
+            await dbPut('batches', batch);
+            state.phase = summary.complete ? 'complete' : 'idle';
+            const incompleteReason = `${batch.failure_reason}。可下载不完整数据包，或继续重试。`;
+            setStatus(summary.complete ? '采集完成，完整性检查通过。' : incompleteReason, !summary.complete);
+            await refreshSummary({ batch, consultations, sessions, messages });
+        }).catch(async error => {
+            state.lastError = `${error.code || 'error'}: ${error.message}`;
+            if (error.code === 'rate_limited') state.adaptiveConcurrency = Math.max(1, Math.floor(state.adaptiveConcurrency / 2));
+            if (error.code === 'stopped') state.phase = 'stopped';
+            else if (error.pause) state.phase = 'paused';
+            else state.phase = 'idle';
+            const batch = activeBatchId ? await dbGet('batches', activeBatchId).catch(() => null) : null;
+            if (batch) await dbPut('batches', { ...batch, status: state.phase, failure_reason: state.lastError, updated_at: new Date().toISOString() });
+            setStatus(error.message, true);
+            if (activeBatchId) await refreshSummary().catch(() => {});
+        }).finally(() => {
+            state.runningPromise = null;
+            state.runningQuery = null;
+            state.progress = null;
+            state.fatalError = null;
+            renderControls();
+            renderQueue();
+        });
+        renderControls();
+        return state.runningPromise;
+    }
+
+    async function loadBatchCompleteness(batchId) {
+        const { batch, consultations, sessions, messages } = await readSnapshot(batchId);
+        if (!batch) return { batch: null, summary: null };
+        return { batch, summary: summarizeCompleteness(batch, consultations, sessions, messages) };
+    }
+
+    async function addCurrentQueryToQueue() {
+        if (isBusy()) throw new ExporterError('busy', '运行期间不能修改队列');
+        // Always read the live page before adding, even if the panel was left on an older tab.
+        const liveQuery = readCurrentContext();
+        if (!liveQuery) throw new ExporterError('query_not_found', '请先在绩效明细页面完成查询');
+        assertQueueRange(state.queryQueue, liveQuery);
+        const existing = state.queryQueue.find(item => item.signature === state.currentQuery.signature && (!item.shopId || !state.currentQuery.shopId || item.shopId === state.currentQuery.shopId));
+        if (existing) Object.assign(existing, state.currentQuery, { status: 'queued' });
+        else state.queryQueue.push({ ...state.currentQuery, status: 'queued' });
+        await persistQueue();
+        renderQueue();
+        setStatus(`已加入批量队列，共 ${state.queryQueue.length} 个查询。`);
+    }
+
+    async function runQueryQueue() {
+        if (state.queueRunningPromise) return state.queueRunningPromise;
+        if (isBusy()) throw new ExporterError('busy', '当前正在处理任务');
+        if (!state.queryQueue.length) throw new ExporterError('empty_queue', '批量队列为空');
+        for (const query of state.queryQueue) assertQueueRange(state.queryQueue, query);
+        state.queueStopRequested = false;
+        state.stopRequested = false;
+        state.lastError = '';
+        state.queueRunningPromise = (async () => {
+            const queue = sortQueueQueries(state.queryQueue);
+            for (let index = 0; index < queue.length; index += 1) {
+                if (state.queueStopRequested) throw new ExporterError('stopped', '队列已停止；已采集数据保留，可继续运行或下载现有结果');
+                const item = queue[index];
+                if (item.status === 'complete' && !state.modal?.querySelector('[data-role="force-refresh"]')?.checked) {
+                    const existing = await loadBatchCompleteness(item.batchId);
+                    if (existing.summary?.complete) continue;
+                    item.status = 'queued';
+                }
+                item.status = 'running';
+                await persistQueue();
+                state.currentPage = PERFORMANCE_PAGES.find(page => page.key === item.pageKey) || state.currentPage;
+                state.currentQuery = item;
+                state.currentBatchId = item.batchId;
+                renderQuery(item);
+                renderQueue();
+                setStatus(`运行队列 ${index + 1}/${queue.length}：${state.currentPage?.label || item.pageKey}`);
+                if (state.queueStopRequested) { item.status = 'queued'; await persistQueue(); throw new ExporterError('stopped', '队列已停止；未启动下一任务，已采集数据保留'); }
+                await runExport(false, item);
+                if (state.queueStopRequested) { item.status = 'incomplete'; await persistQueue(); throw new ExporterError('stopped', '队列已停止；未启动后续任务，已采集数据保留'); }
+                if (state.lastError) {
+                    item.status = 'incomplete';
+                    await persistQueue();
+                    throw new ExporterError('queue_paused', state.lastError);
+                }
+                const { batch, summary } = await loadBatchCompleteness(item.batchId);
+                item.status = summary?.complete ? 'complete' : (batch?.status || 'incomplete');
+                await persistQueue();
+                renderQueue();
+                if (item.status !== 'complete') {
+                    const summaryReason = summary
+                        ? `未处理${summary.unprocessed_count}，失败${summary.failed_count}，消息数量异常${summary.message_mismatch_count}`
+                        : '';
+                    const underlying = cleanText(batch?.failure_reason).replace(/^[a-z_]+:\s*/i, '') || summaryReason;
+                    throw new ExporterError('queue_paused', `${state.currentPage?.label || item.pageKey}未完整完成，队列已停止${underlying ? `：${underlying}` : '，请处理后继续'}`);
+                }
+            }
+            setStatus(`批量队列完成，共 ${queue.length} 个查询。下一步点击“保存到工作台并打开”。`);
+        })().catch(error => {
+            state.lastError = `${error.code || 'error'}: ${error.message}`;
+            setStatus(error.message, true);
+        }).finally(() => {
+            state.queueRunningPromise = null;
+            renderControls();
+            renderQueue();
+        });
+        renderControls();
+        return state.queueRunningPromise;
+    }
+
+    function arrayToCsv(rows, columns) {
+        const header = columns.map(column => csvEscape(column.label)).join(',');
+        const body = rows.map(row => columns.map(column => csvEscape(typeof column.value === 'function' ? column.value(row) : row[column.value])).join(',')).join('\r\n');
+        return `\uFEFF${header}${body ? `\r\n${body}` : ''}`;
+    }
+
+    function downloadBlob(filename, blob) {
+        const url = URL.createObjectURL(blob);
+        const anchor = document.createElement('a');
+        anchor.href = url;
+        anchor.download = filename;
+        document.body.appendChild(anchor);
+        anchor.click();
+        anchor.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 60000);
+    }
+
+    function downloadText(filename, content, mimeType) { downloadBlob(filename, new Blob([content], { type: `${mimeType};charset=utf-8` })); }
+
+    async function loadExportData(batchId = state.currentBatchId || state.currentQuery?.batchId) {
+        if (!batchId) throw new ExporterError('no_batch', '请先读取当前查询或开始采集');
+        const { batch, consultations, sessions, messages } = await readSnapshot(batchId);
+        if (!batch) throw new ExporterError('no_batch', '当前查询尚无已保存批次');
+        // Fast ASCII comparison for ISO-8601 timestamps and hex-hash IDs (20-40x faster than localeCompare)
+        consultations.sort((a, b) => compareAsc(a.start_time, b.start_time) || compareAsc(a.consultation_id, b.consultation_id));
+        sessions.sort((a, b) => compareAsc(a.first_message_time, b.first_message_time) || compareAsc(a.chat_key, b.chat_key));
+        messages.sort((a, b) => compareAsc(a.timestamp, b.timestamp) || compareAsc(a.global_message_id, b.global_message_id));
+        return { batch, consultations, sessions, messages };
+    }
+
+    function exportDatePart(batch) {
+        return safeFilePart(batch.query_start_date === batch.query_end_date ? batch.query_start_date : `${batch.query_start_date}_to_${batch.query_end_date}`);
+    }
+
+    function exportPrefix(batch) {
+        return PAGE_ADAPTERS[batch.page_key]?.filePrefix || 'sycm';
+    }
+
+    function consultationCsv(consultations) {
+        const columns = [
+            ['明细记录ID', 'consultation_id'], ['记录类型', 'record_type'], ['来源记录ID', 'source_record_id'], ['聊天键', 'chat_key'], ['商品ID', 'product_id'], ['商品标题', 'product_title'],
+            ['商品链接', 'product_url'], ['商品图片', 'product_image_url'], ['买家脱敏名', 'buyer_masked'], ['买家原始昵称', 'buyer_raw'],
+            ['买家匿名ID', 'buyer_anonymous'], ['客服账号ID', 'staff_account_id'], ['客服账号', 'staff_account_name'], ['客服显示名', 'staff_display_name'],
+            ['咨询状态代码', 'consultation_status_code'], ['咨询状态', 'consultation_status_label'], ['开始时间', 'start_time'], ['结束时间', 'end_time'],
+            ['客服先回复', 'reception_seller_first'], ['未回复', 'reception_unreplied'], ['订单ID', 'order_id'], ['父订单ID', 'parent_order_id'],
+            ['订单创建时间', 'order_created_time'], ['付款时间', 'order_pay_time'], ['下单金额', 'order_created_amount'], ['实付金额', 'order_paid_amount'], ['支付状态', 'pay_status'],
+            ['评价来源', 'evaluation_source'], ['评价分数', 'evaluation_score'], ['服务时间', 'service_time'], ['邀评时间', 'evaluation_send_time'],
+            ['售后单ID', 'after_sale_case_id'], ['售后场景', 'after_sale_scene'], ['售后状态', 'after_sale_status'], ['一级原因ID', 'after_sale_reason_id'], ['一级原因', 'after_sale_reason'],
+            ['申请退款金额', 'refund_claim_amount'], ['实际退款金额', 'refund_real_amount'], ['卖家责任', 'seller_responsible'], ['退款超时', 'refund_timeout'], ['判责超时', 'judgment_timeout'],
+            ['售后处理人', 'refund_processor'], ['操作列表', 'action_list'],
+            ['明细校验状态', 'list_record_status'], ['来源出现次数', 'list_occurrence_count'],
+            ['采集状态', 'capture_status'], ['失败原因', 'failure_reason']
+        ].map(([label, value]) => ({ label, value }));
+        return arrayToCsv(consultations, columns);
+    }
+
+    function sessionCsv(sessions) {
+        const columns = [
+            ['聊天键', 'chat_key'], ['咨询日期', 'consultation_date'], ['买家脱敏名', 'buyer_masked'], ['买家原始昵称', 'buyer_raw'],
+            ['买家匿名ID', 'buyer_anonymous'], ['客服账号ID', 'staff_account_id'], ['客服账号', 'staff_account_name'], ['客服显示名', 'staff_display_name'],
+            ['关联商品数', 'associated_product_count'], ['关联商品ID', row => row.associated_product_ids.join('|')], ['消息数', 'message_count'],
+            ['买家消息数', 'buyer_message_count'], ['客服消息数', 'seller_message_count'], ['首条消息时间', 'first_message_time'], ['末条消息时间', 'last_message_time'],
+            ['状态', 'status'], ['共享缓存命中', 'cache_hit'], ['重试次数', 'retry_count'], ['失败原因', 'failure_reason']
+        ].map(([label, value]) => ({ label, value }));
+        return arrayToCsv(sessions, columns);
+    }
+
+    function messagesTextChunks(messages) {
+        const chunks = [];
+        for (let offset = 0; offset < messages.length; offset += 500) {
+            chunks.push(messages.slice(offset, offset + 500).map(message => JSON.stringify(message)).join('\n') + '\n');
+        }
+        return chunks;
+    }
+
+    function makeManifest({ batch, consultations, sessions, messages }) {
+        const summary = summarizeCompleteness(batch, consultations, sessions, messages);
+        return {
+            app_version: APP_VERSION,
+            schema_version: DATA_SCHEMA_VERSION,
+            source: batch.source,
+            page_key: batch.page_key,
+            batch_id: batch.id,
+            shop_id: batch.shop_id || '',
+            batch_status: batch.status,
+            snapshot_at: batch.snapshot_at || '',
+            query_start_date: batch.query_start_date,
+            query_end_date: batch.query_end_date,
+            query_params: batch.query_params,
+            started_at: batch.started_at,
+            completed_at: batch.completed_at,
+            exported_at: new Date().toISOString(),
+            raw_message_count: sessions.reduce((sum, session) => sum + Number(session.source_message_count || 0), 0),
+            deduplicated_message_count: messages.length,
+            shared_cache_hit_count: sessions.filter(session => session.cache_hit).length,
+            list_audit: batch.list_audit || null,
+            ...summary,
+            complete: summary.complete && batch.status === 'complete'
+        };
+    }
+
+    const TEXT_ENCODER = new TextEncoder();
+
+    function encodeChunks(chunks) {
+        return chunks.map(text => TEXT_ENCODER.encode(text));
+    }
+
+    function makeExportFiles(data, selectedIndex) {
+        const { batch } = data;
+        const manifest = makeManifest(data);
+        const date = exportDatePart(batch);
+        const prefix = exportPrefix(batch);
+        const recordPrefix = batch.page_key === 'product' ? 'sycm_product_consultations' : `${prefix}_records`;
+        const makeTextFile = (name, text, mime = 'text/plain;charset=utf-8') => {
+            const bytes = TEXT_ENCODER.encode(text);
+            return { name, bytesChunks: [bytes], size: bytes.byteLength, blob: new Blob([bytes], { type: mime }) };
+        };
+        // Factories defer CSV/JSONL serialization until that file is actually requested.
+        const factories = [
+            () => makeTextFile(`${recordPrefix}_${date}.csv`, consultationCsv(data.consultations)),
+            () => makeTextFile(`${prefix}_chat_sessions_${date}.csv`, sessionCsv(data.sessions)),
+            () => {
+                const chunks = encodeChunks(messagesTextChunks(data.messages));
+                return { name: `${prefix}_messages_${date}.jsonl`, bytesChunks: chunks,
+                    size: chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0),
+                    blob: new Blob(chunks, { type: 'application/x-ndjson;charset=utf-8' }) };
+            },
+            () => makeTextFile(`${prefix}_export_manifest_${date}.json`, JSON.stringify(manifest, null, 2) + '\n')
+        ];
+        const selected = selectedIndex === undefined ? factories : [factories[selectedIndex]];
+        if (selected.some(factory => !factory)) throw new ExporterError('invalid_export', '未知下载文件类型');
+        return { manifest, files: selected.map(factory => factory()) };
+    }
+
+    // Slice-by-8 CRC32 tables (8KB memory, >300 MB/s throughput in V8, 100% bit-identical to IEEE 802.3 CRC32).
+    const CRC_TABLES = (() => {
+        const tables = Array.from({ length: 8 }, () => new Uint32Array(256));
+        const t0 = tables[0];
+        for (let i = 0; i < 256; i += 1) {
+            let c = i;
+            for (let bit = 0; bit < 8; bit += 1) c = (c >>> 1) ^ ((c & 1) ? 0xedb88320 : 0);
+            t0[i] = c >>> 0;
+        }
+        for (let t = 1; t < 8; t += 1) {
+            const prev = tables[t - 1];
+            const curr = tables[t];
+            for (let i = 0; i < 256; i += 1) {
+                curr[i] = (prev[i] >>> 8) ^ t0[prev[i] & 0xff];
+            }
+        }
+        return tables;
+    })();
+
+    function updateCrc32Bytes(crc, bytes) {
+        const t0 = CRC_TABLES[0], t1 = CRC_TABLES[1], t2 = CRC_TABLES[2], t3 = CRC_TABLES[3];
+        const t4 = CRC_TABLES[4], t5 = CRC_TABLES[5], t6 = CRC_TABLES[6], t7 = CRC_TABLES[7];
+        let i = 0;
+        const len = bytes.length;
+        const limit = len - 7;
+        while (i < limit) {
+            const lo = (bytes[i] | (bytes[i + 1] << 8) | (bytes[i + 2] << 16) | (bytes[i + 3] << 24)) ^ crc;
+            const hi = bytes[i + 4] | (bytes[i + 5] << 8) | (bytes[i + 6] << 16) | (bytes[i + 7] << 24);
+            crc = t7[lo & 0xff] ^ t6[(lo >>> 8) & 0xff] ^ t5[(lo >>> 16) & 0xff] ^ t4[lo >>> 24]
+                ^ t3[hi & 0xff] ^ t2[(hi >>> 8) & 0xff] ^ t1[(hi >>> 16) & 0xff] ^ t0[hi >>> 24];
+            i += 8;
+        }
+        while (i < len) {
+            crc = t0[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
+            i += 1;
+        }
+        return crc >>> 0;
+    }
+
+    async function computeFileCrc32(file) {
+        let crc = 0xffffffff;
+        let processedSinceYield = 0;
+        const YIELD_INTERVAL_BYTES = 8 * 1024 * 1024;
+        if (Array.isArray(file.bytesChunks)) {
+            for (const chunk of file.bytesChunks) {
+                crc = updateCrc32Bytes(crc, chunk);
+                processedSinceYield += chunk.byteLength;
+                if (processedSinceYield >= YIELD_INTERVAL_BYTES) {
+                    processedSinceYield = 0;
+                    await yieldToMain();
+                }
+            }
+            return (crc ^ 0xffffffff) >>> 0;
+        }
+        // Fallback for callers passing raw { name, blob }
+        const reader = file.blob.stream().getReader();
+        try {
+            while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                crc = updateCrc32Bytes(crc, value);
+                processedSinceYield += value.byteLength;
+                if (processedSinceYield >= YIELD_INTERVAL_BYTES) {
+                    processedSinceYield = 0;
+                    await yieldToMain();
+                }
+            }
+        } finally { reader.releaseLock(); }
+        return (crc ^ 0xffffffff) >>> 0;
+    }
+
+    // Standard ZIP STORE: zero external libraries, Slice-by-8 CRC32, zero 4ms timer clamping.
+    async function buildZip(files) {
+        if (files.length > 65535) throw new ExporterError('zip_limit', '文件过多，请按任务分包下载');
+        const localParts = [], directory = [];
+        let offset = 0;
+        const names = new Set();
+        for (const file of files) {
+            if (names.has(file.name) || file.name.split('/').includes('..') || /^[\\/]/.test(file.name)) throw new ExporterError('zip_name', '压缩包内文件路径重复或无效');
+            names.add(file.name);
+            const name = TEXT_ENCODER.encode(file.name);
+            const fileSize = typeof file.size === 'number' ? file.size : file.blob.size;
+            if (name.length > 65535 || fileSize > 0xffffffff || offset + fileSize + name.length + 30 > 0xffffffff) throw new ExporterError('zip_limit', '数据包超过4GB，请按任务分包下载');
+            const crc = await computeFileCrc32(file);
+            const local = new Uint8Array(30), lv = new DataView(local.buffer);
+            lv.setUint32(0, 0x04034b50, true); lv.setUint16(4, 20, true); lv.setUint16(6, 0x0800, true);
+            lv.setUint16(12, 33, true); lv.setUint32(14, crc, true); lv.setUint32(18, fileSize, true); lv.setUint32(22, fileSize, true); lv.setUint16(26, name.length, true);
+            const central = new Uint8Array(46), cv = new DataView(central.buffer);
+            cv.setUint32(0, 0x02014b50, true); cv.setUint16(4, 20, true); cv.setUint16(6, 20, true); cv.setUint16(8, 0x0800, true);
+            cv.setUint16(14, 33, true); cv.setUint32(16, crc, true); cv.setUint32(20, fileSize, true); cv.setUint32(24, fileSize, true); cv.setUint16(28, name.length, true); cv.setUint32(42, offset, true);
+            if (Array.isArray(file.bytesChunks)) localParts.push(local, name, ...file.bytesChunks);
+            else localParts.push(local, name, file.blob);
+            directory.push(central, name);
+            offset += 30 + name.length + fileSize;
+        }
+        const directorySize = directory.reduce((sum, bytes) => sum + bytes.length, 0);
+        if (offset + directorySize + 22 > 0xffffffff) throw new ExporterError('zip_limit', '数据包过大，请按任务分包下载');
+        const end = new Uint8Array(22), ev = new DataView(end.buffer);
+        ev.setUint32(0, 0x06054b50, true); ev.setUint16(8, files.length, true); ev.setUint16(10, files.length, true); ev.setUint32(12, directorySize, true); ev.setUint32(16, offset, true);
+        return new Blob([...localParts, ...directory, end], { type: 'application/zip' });
+    }
+
+    function packageName(batch, complete) {
+        return `${safeFilePart(batch.shop_id || '历史店铺')}_${safeFilePart(batch.page_key)}_${exportDatePart(batch)}_${stableHash(batch.query_signature || batch.id).slice(0, 8)}_${complete ? '完整' : '不完整'}`;
+    }
+
+    async function withExport(operation) {
+        if (isBusy()) throw new ExporterError('busy', '请等采集结束或停止后再下载，避免导出不同进度的数据');
+        state.exportBusy = true;
+        renderControls();
+        try { await exclusiveTask(operation); }
+        finally { state.exportBusy = false; renderControls(); }
+    }
+
+    async function exportSingle(index) {
+        return withExport(async () => {
+            const data = await loadExportData();
+            const result = makeExportFiles(data, index);
+            const file = result.files[0];
+            downloadBlob(`${packageName(data.batch, result.manifest.complete)}_${file.name}`, file.blob);
+        });
+    }
+
+    async function exportPackage(queue = false, toWorkbench = false) {
+        return withExport(async () => {
+            if (toWorkbench && (typeof window === 'undefined' || typeof window.__journeySendToWorkbench !== 'function')) {
+                throw new ExporterError('workbench_unavailable', '工作台连接尚未就绪，请刷新重试；也可先下载 ZIP 备份。');
+            }
+            setStatus(toWorkbench ? '正在本机整理数据，准备保存到工作台…' : '正在本地极速打包，数据不会上传…');
+            const targets = queue ? state.queryQueue : [{ batchId: state.currentBatchId || state.currentQuery?.batchId }];
+            if (!targets.length) throw new ExporterError('no_batch', '没有可导出的任务');
+            const files = [], tasks = [], seen = new Set();
+            for (const target of targets) {
+                if (!target.batchId || seen.has(target.batchId)) continue;
+                seen.add(target.batchId);
+                let data;
+                try { data = await loadExportData(target.batchId); }
+                catch (error) {
+                    if (error.code !== 'no_batch') throw error;
+                    tasks.push({ batch_id: target.batchId, page: target.pageKey, status: 'not_collected', complete: false }); continue;
+                }
+                const result = makeExportFiles(data);
+                const folder = packageName(data.batch, result.manifest.complete);
+                files.push(...result.files.map(file => ({ ...file, name: `${folder}/${file.name}` })));
+                tasks.push({ batch_id: data.batch.id, folder, complete: result.manifest.complete, failed_count: result.manifest.failed_count, unprocessed_count: result.manifest.unprocessed_count });
+                setStatus(`已整理 ${tasks.length}/${targets.length} 个任务，正在生成本地数据包…`);
+            }
+            if (!files.length) throw new ExporterError('no_data', '队列尚无已采集数据');
+            const complete = tasks.every(task => task.complete);
+            const manifestBytes = TEXT_ENCODER.encode(JSON.stringify({ app_version: APP_VERSION, exported_at: new Date().toISOString(), complete, tasks }, null, 2));
+            files.push({ name: '数据包清单.json', bytesChunks: [manifestBytes], size: manifestBytes.byteLength, blob: new Blob([manifestBytes]) });
+            const blob = await buildZip(files);
+            const name = queue ? `绩效队列_${new Date().toISOString().slice(0, 10)}_${complete ? '完整' : '不完整'}` : tasks[0].folder;
+            if (toWorkbench) {
+                setStatus('数据包已整理，正在保存到本机工作台并打开…');
+                await window.__journeySendToWorkbench(blob, `${name}.zip`);
+                setStatus(complete ? '已保存到本机工作台并打开，可继续分析。' : '已保存现有数据并打开工作台；队列尚未采集完整，请在工作台核对覆盖情况。', !complete);
+                return;
+            }
+            downloadBlob(`${name}.zip`, blob);
+            setStatus(complete ? 'ZIP 已生成，浏览器已开始下载；下一步在客服分析工作台导入此 ZIP。' : '已下载不完整数据包；请查看包内清单，未采集或失败任务没有被隐去。', !complete);
+        });
+    }
+
+    async function diagnosticPayload() {
+        let query = state.runningQuery || state.currentQuery;
+        const currentPage = PERFORMANCE_PAGES.find(page => page.key === query?.pageKey) || detectCurrentPerformancePage();
+        if (!query && SUPPORTED_PAGE_KEYS.has(currentPage.key)) {
+            try { query = detectExportQuery(currentPage.key); } catch (_) { /* reported below */ }
+        }
+        const params = query?.params || {};
+        const batch = query?.batchId ? await dbGet('batches', query.batchId).catch(() => null) : null;
+        const apiResources = currentApiResources();
+        const dataResources = currentDataResources();
+        const schemaProbe = SUPPORTED_PAGE_KEYS.has(currentPage.key)
+            ? { status: 'not_required' }
+            : await probeCurrentPageSchema(currentPage);
+        return {
+            app_version: APP_VERSION,
+            schema_version: DATA_SCHEMA_VERSION,
+            generated_at: new Date().toISOString(),
+            page: { origin: location.origin, pathname: location.pathname, hash: location.hash },
+            performance_page: { key: currentPage.key, label: currentPage.label },
+            adapter_status: SUPPORTED_PAGE_KEYS.has(currentPage.key) ? 'supported' : 'diagnostic_only',
+            query_detected: Boolean(query),
+            query: query ? {
+                start_date: query.startDate,
+                end_date: query.endDate,
+                parameter_names: Object.keys(params).sort(),
+                has_account_filter: Boolean(params.accountId),
+                has_item_filter: Boolean(params.itemId),
+                has_buyer_filter: Boolean(params.buyerNick),
+                has_status_filter: Boolean(params.cstStatus),
+                date_type: params.dateType || '',
+                date_range: params.dateRange || ''
+            } : null,
+            capabilities: {
+                indexed_db: typeof indexedDB !== 'undefined',
+                fetch: typeof fetch === 'function',
+                performance_resources: typeof performance?.getEntriesByType === 'function'
+            },
+            recent_same_origin_api_resources: apiResources,
+            recent_fetch_xhr_resources: dataResources,
+            observed_page_requests: state.observedRequests.slice(-100),
+            schema_probe: schemaProbe,
+            list_checkpoint: batch?.list_checkpoint_meta ? { saved_pages: batch.list_checkpoint_meta.page_count, expected_count: batch.list_checkpoint_meta.expectedCount } : null,
+            list_audit: batch?.list_audit || null,
+            phase: state.phase,
+            last_error: state.lastError
+        };
+    }
+
+    async function downloadDiagnostic() {
+        setStatus('正在只读获取脱敏字段结构…');
+        const payload = await diagnosticPayload();
+        downloadText(`sycm_${safeFilePart(payload.performance_page.key)}_diagnostic_${Date.now()}.json`, `${JSON.stringify(payload, null, 2)}\n`, 'application/json');
+        setStatus(payload.schema_probe?.status === 'ok'
+            ? '增强诊断已下载，不包含聊天正文或身份字段值。'
+            : `诊断已下载；字段探测状态：${payload.schema_probe?.status || 'unknown'}。`);
+    }
+
+    function panelHtml() {
+        return `
+            <div class="sycm-exporter-card">
+                <div class="sycm-exporter-header"><div><span class="sycm-exporter-brand">运营之旅 · 数据采集</span><strong>绩效聊天导出</strong></div><span>v${APP_VERSION}</span><button data-action="close" aria-label="关闭面板">×</button></div>
+                <p class="sycm-exporter-intro">先在页面选择日期，再按 1 → 4 采集。保存后直接进入本机分析工作台。</p>
+                <ol class="sycm-exporter-steps" aria-label="导出步骤"><li><b>①</b>读取范围</li><li><b>②</b>加入类别</li><li><b>③</b>运行采集</li><li><b>④</b>保存分析</li></ol>
+                <section class="sycm-exporter-section"><h3>① 读取范围</h3><div class="sycm-exporter-query">尚未识别当前绩效明细页面</div><button data-action="detect">读取当前查询</button><p class="journey-step-feedback" data-feedback="detect" role="status" hidden></p></section>
+                <section class="sycm-exporter-section"><div class="sycm-exporter-title"><h3>② 加入类别</h3><button data-action="queue-add" class="primary">加入当前类别</button></div><p class="journey-step-feedback" data-feedback="queue-add" role="status" hidden></p><p class="sycm-exporter-note">切换页面上的明细标签、等待查询完成，再加入。六类使用相同日期；也可只导出需要的类别。</p><p class="journey-step-feedback" data-range-notice hidden></p><div class="sycm-exporter-coverage" aria-label="当前日期范围的六类队列状态"></div><details class="sycm-exporter-queue-details"><summary>查看队列与范围</summary><div class="sycm-exporter-queue-items"></div><button data-action="queue-clear">清空队列（保留历史数据）</button></details></section>
+                <section class="sycm-exporter-section"><div class="sycm-exporter-title"><h3>③ 运行采集</h3><button data-action="queue-run" class="primary">运行队列</button></div><div class="sycm-exporter-queue">尚未加入查询</div><div class="sycm-exporter-summary">尚未开始采集</div><div class="sycm-exporter-status" role="status" aria-live="polite">状态：尚未开始</div><div class="sycm-exporter-actions"><button data-action="start">仅采当前类别</button><button data-action="pause">暂停</button><button data-action="stop">停止</button></div></section>
+                <section class="sycm-exporter-section"><h3>④ 保存并开始分析</h3><button data-action="workbench-save" class="primary sycm-exporter-wide">保存到工作台并打开</button><button data-action="queue-package" class="sycm-exporter-wide">下载整个队列 ZIP 备份</button><p class="sycm-exporter-note">保存会在本机传递明细、会话、消息与清单，不会发送到 AI；也可下载 ZIP 留作备份。“采集完成”不代表每笔交易都有聊天。</p></section>
+                <details class="sycm-exporter-advanced"><summary>更多操作 · 单类下载 / 历史 / 故障处理</summary><div class="sycm-exporter-actions downloads"><button data-action="package">下载当前类别 ZIP</button><button data-action="retry">重试失败</button><button data-action="diagnostic">下载诊断</button></div><label class="sycm-exporter-note"><input type="checkbox" data-role="force-refresh"> 强制重新同步（忽略本机缓存）</label><h3>本机历史任务</h3><div class="sycm-exporter-history"><select data-role="history" aria-label="历史任务"><option value="">请选择已采集任务</option></select><button data-action="history-load">查看</button><button data-action="history-refresh">刷新</button></div><details><summary>单文件下载</summary><div class="sycm-exporter-actions downloads"><button data-action="consultations">商品咨询 CSV</button><button data-action="sessions">聊天会话 CSV</button><button data-action="messages">消息 JSONL</button><button data-action="manifest">完整性 JSON</button></div></details></details>
+                <p class="sycm-exporter-note sycm-exporter-footer">仅在本机保存；刷新后需手动继续。遇登录失效、验证或限流请先处理页面提示。不会自动上传数据。</p>
+            </div>`;
+    }
+
+    function addStyles() {
+        if (document.getElementById('sycm-product-chat-exporter-style')) return;
+        const style = document.createElement('style'); style.id = 'sycm-product-chat-exporter-style';
+        style.textContent = `
+            #sycm-product-chat-exporter-launch{position:fixed;right:24px;bottom:92px;z-index:999999;border:1px solid #4b63ff;border-radius:9px;padding:11px 17px;background:#4b63ff;color:white;box-shadow:0 4px 14px #171d291a;cursor:pointer;font:13px Arial,"Microsoft YaHei",sans-serif}
+            #sycm-product-chat-exporter-modal{position:fixed;right:24px;top:24px;bottom:24px;z-index:1000000;width:490px;max-width:calc(100vw - 32px);font:13px/1.65 Arial,"Microsoft YaHei UI","Microsoft YaHei",sans-serif;color:#171d29;text-align:left}
+            #sycm-product-chat-exporter-modal *{box-sizing:border-box}#sycm-product-chat-exporter-modal p{margin:0}#sycm-product-chat-exporter-modal h3{font:600 14px/1.5 Arial,"Microsoft YaHei",sans-serif;margin:0 0 12px}
+            #sycm-product-chat-exporter-modal .sycm-exporter-card{background:#fff;border:1px solid #dfe6f5;border-radius:12px;box-shadow:0 14px 48px #171d2926;height:100%;overflow:auto;padding:24px}
+            #sycm-product-chat-exporter-modal .sycm-exporter-header{display:flex;align-items:center;gap:14px;margin-bottom:12px}.sycm-exporter-header>div{flex:1}.sycm-exporter-header strong{font-size:22px;line-height:1.5;display:block;letter-spacing:-.3px}.sycm-exporter-header span{color:#657087;font-size:11px}.sycm-exporter-brand{display:block;margin-bottom:3px}.sycm-exporter-header button{border:0!important;background:none!important;font-size:24px!important;padding:0 4px!important}
+            #sycm-product-chat-exporter-modal button,#sycm-product-chat-exporter-modal select{font:inherit;color:#465bd4;background:#f2f5fb;border:1px solid #dfe6f5;border-radius:8px;padding:8px 12px;cursor:pointer;min-width:0;line-height:1.4}#sycm-product-chat-exporter-modal button.primary{background:#4b63ff;color:#fff;border-color:#4b63ff}#sycm-product-chat-exporter-modal button:hover{border-color:#a4b1ef}#sycm-product-chat-exporter-modal button:disabled{opacity:.45;cursor:not-allowed}#sycm-product-chat-exporter-modal button:focus-visible,#sycm-product-chat-exporter-modal select:focus-visible,#sycm-product-chat-exporter-modal summary:focus-visible{outline:2px solid #4b63ff;outline-offset:3px}
+            .sycm-exporter-intro{color:#657087;font-size:12px}.sycm-exporter-steps{display:grid;grid-template-columns:repeat(4,1fr);list-style:none;margin:19px 0 0!important;padding:0!important;gap:8px}.sycm-exporter-steps li{color:#657087;font-size:11px;display:flex;align-items:center;gap:6px;white-space:nowrap}.sycm-exporter-steps b{display:inline-grid;place-items:center;color:#4b63ff;width:23px;height:23px;font-size:20px}
+            .sycm-exporter-section{border-top:1px solid #e9edf6;margin-top:21px;padding-top:20px}.sycm-exporter-title{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:10px}.sycm-exporter-title h3{margin-bottom:0!important}.sycm-exporter-query{color:#657087;word-break:break-word;margin-bottom:12px;font-size:12px}.sycm-exporter-note{display:block;color:#657087;font-size:11px;margin-top:10px!important}.sycm-exporter-queue{font-size:12px;color:#465bd4;margin:14px 0 10px}.sycm-exporter-summary{font-size:12px;color:#657087;line-height:1.8;margin-bottom:12px}.sycm-exporter-status{padding:10px 12px;background:#f2f5fb;color:#465bd4;font-size:12px;border-radius:7px}.sycm-exporter-status.error{background:#fff5f2;color:#a6422f}.sycm-exporter-actions{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin-top:12px}.sycm-exporter-actions.downloads{grid-template-columns:repeat(2,minmax(0,1fr))}.journey-step-feedback{margin:8px 0 0;padding:8px 10px;border-left:3px solid #16804b;background:#edf8f0;color:#135b38;font-size:13px;font-weight:600}.journey-step-feedback[data-state="error"]{border-left-color:#bd3838;background:#fff1f1;color:#9e2828}.sycm-exporter-wide{width:100%}.sycm-exporter-wide+.sycm-exporter-wide{margin-top:8px}
+            .sycm-exporter-coverage{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin-top:8px}.sycm-exporter-coverage-item{padding:5px 7px;border:1px solid #e1e5ec;border-radius:6px;background:#f5f6f8;display:flex;align-items:center;flex-wrap:wrap;gap:2px 5px;font-size:12px;font-weight:600}.sycm-exporter-coverage-item small{color:#525d6d;font-size:11px}.sycm-exporter-coverage-item.queued,.sycm-exporter-coverage-item.complete{background:#edf8f0;border-color:#c5e3cc}.sycm-exporter-coverage-item.queued small,.sycm-exporter-coverage-item.complete small{color:#135b38}.sycm-exporter-coverage-item.queued small::before,.sycm-exporter-coverage-item.complete small::before{content:"✓ ";font-weight:700}.sycm-exporter-coverage-item.running{background:#edf1ff;border-color:#cdd7ff}.sycm-exporter-coverage-item.running small{color:#3545ba}.sycm-exporter-coverage-item.incomplete{background:#fff4e7;border-color:#efdbc0}.sycm-exporter-coverage-item.incomplete small{color:#934016}.sycm-exporter-queue-items{font-size:11px;color:#657087;margin:8px 0 12px}.sycm-exporter-queue-item{padding:7px 0;border-bottom:1px solid #e9edf6}.sycm-exporter-advanced{border-top:1px solid #e9edf6;padding-top:17px;margin-top:20px}.sycm-exporter-advanced h3{margin:18px 0 8px!important}#sycm-product-chat-exporter-modal details{margin-top:12px}#sycm-product-chat-exporter-modal summary{color:#657087;font-size:12px;cursor:pointer}.sycm-exporter-history{display:flex;gap:7px}.sycm-exporter-history select{flex:1;width:0}.sycm-exporter-history button{padding:7px 10px!important}.sycm-exporter-footer{padding-top:16px;border-top:1px solid #e9edf6;margin-top:18px!important}
+            @media(max-width:600px){#sycm-product-chat-exporter-modal{right:12px;top:12px;bottom:12px;max-width:calc(100vw - 24px)}#sycm-product-chat-exporter-modal .sycm-exporter-card{padding:20px}.sycm-exporter-steps{grid-template-columns:repeat(2,1fr);gap:9px}.sycm-exporter-coverage{grid-template-columns:repeat(2,minmax(0,1fr))}.sycm-exporter-actions{grid-template-columns:repeat(2,minmax(0,1fr))}.sycm-exporter-header strong{font-size:20px}}
+        `;
+        document.head.appendChild(style);
+    }
+
+    function setStatus(message, error) {
+        const element = state.modal?.querySelector('.sycm-exporter-status');
+        if (!element) return;
+        element.textContent = `状态：${message}`;
+        element.classList.toggle('error', Boolean(error));
+    }
+
+    function assertQueueRange(queue, query) {
+        if (queue.some(item => item.startDate !== query.startDate || item.endDate !== query.endDate)) throw new ExporterError('queue_range_mismatch', '队列已有不同日期范围。请恢复同一日期，或先下载并清空旧队列，再开始新范围。');
+        if (queue.some(item => item.shopId && query.shopId && item.shopId !== query.shopId)) throw new ExporterError('queue_shop_mismatch', '队列已有其他店铺任务，请先下载并清空旧队列。');
+    }
+
+    function queueCoverage(queries) {
+        return PERFORMANCE_PAGES.map(page => {
+            const items = queries.filter(item => item.pageKey === page.key);
+            const complete = items.length > 0 && items.every(item => item.status === 'complete');
+            const running = items.some(item => item.status === 'running');
+            const incomplete = items.some(item => ['incomplete', 'paused', 'stopped', 'failed'].includes(item.status));
+            return { key: page.key, label: page.label.replace(/明细$/, ''), count: items.length,
+                status: running ? 'running' : complete ? 'complete' : incomplete ? 'incomplete' : items.length ? 'queued' : 'missing',
+                text: running ? '采集中' : complete ? '已完成' : incomplete ? '待续传' : items.length ? '已加入' : '未加入' };
+        });
+    }
+
+    function queueRangeMismatch() {
+        const current = state.currentQuery;
+        return Boolean(current && state.queryQueue.some(item =>
+            item.startDate !== current.startDate || item.endDate !== current.endDate));
+    }
+
+    function renderQueue() {
+        if (!state.modal) return;
+        const completed = state.queryQueue.filter(item => item.status === 'complete').length;
+        const mismatch = queueRangeMismatch();
+        const coverage = queueCoverage(mismatch ? [] : state.queryQueue);
+        const previous = state.queryQueue[0];
+        const notice = state.modal.querySelector('[data-range-notice]');
+        notice.hidden = !mismatch;
+        notice.textContent = mismatch
+            ? '当前日期与旧队列不同。旧队列 ' + previous.startDate + ' 至 ' + previous.endDate + ' 仍可保存。采集当前月份前，展开下方“查看队列与范围”，清空队列后重新添加。'
+            : '';
+        notice.dataset.state = 'error';
+        const running = state.queryQueue.find(item => item.status === 'running');
+        const runningLabel = running ? ` ｜ 当前 ${PERFORMANCE_PAGES.find(page => page.key === running.pageKey)?.label || running.pageKey}` : '';
+        state.modal.querySelector('.sycm-exporter-queue').textContent = `已加入 ${coverage.filter(item => item.count).length}/6 类 · ${state.queryQueue.length} 个查询 ｜ 已完成 ${completed}${runningLabel}`;
+        if (mismatch) state.modal.querySelector('.sycm-exporter-queue').textContent =
+            '当前范围未加入队列。旧队列已完成 ' + completed + '/' + state.queryQueue.length + ' 个查询';
+        const grid = state.modal.querySelector('.sycm-exporter-coverage'); grid.replaceChildren();
+        for (const item of coverage) {
+            const cell = document.createElement('div'); cell.className = `sycm-exporter-coverage-item ${item.status}`;
+            const label = document.createElement('span'); label.textContent = item.label;
+            const status = document.createElement('small'); status.textContent = item.text + (item.count > 1 ? ` ×${item.count}` : '');
+            cell.append(label, status); grid.appendChild(cell);
+        }
+        const list = state.modal.querySelector('.sycm-exporter-queue-items'); list.replaceChildren();
+        if (!state.queryQueue.length) list.textContent = '队列为空。先加入当前类别，再切换页面标签添加其他类别。';
+        for (const item of state.queryQueue) {
+            const row = document.createElement('div'); row.className = 'sycm-exporter-queue-item';
+            row.textContent = `${PERFORMANCE_PAGES.find(page => page.key === item.pageKey)?.label || item.pageKey} · ${item.startDate} ~ ${item.endDate}${item.params?.accountId ? ' · 有客服筛选' : ''}${item.params?.itemId ? ' · 有商品筛选' : ''}${item.shopId ? ` · 店铺${item.shopId}` : ' · 店铺待核对'}`;
+            list.appendChild(row);
+        }
+    }
+
+    function renderControls() {
+        if (!state.modal) return;
+        const running = isBusy();
+        const exportSupported = SUPPORTED_PAGE_KEYS.has(state.currentPage?.key) && Boolean(state.currentQuery);
+        state.modal.querySelector('[data-action="start"]').disabled = !exportSupported || (running && !state.pauseRequested);
+        state.modal.querySelector('[data-action="pause"]').disabled = !state.runningPromise || state.pauseRequested;
+        state.modal.querySelector('[data-action="stop"]').disabled = !state.runningPromise && !state.queueRunningPromise;
+        state.modal.querySelector('[data-action="start"]').textContent = state.runningPromise && state.pauseRequested ? '继续采集' : '仅采当前类别';
+        state.modal.querySelector('[data-action="queue-run"]').textContent = state.queryQueue.some(item => ['incomplete', 'paused', 'stopped'].includes(item.status)) ? '继续运行队列' : '运行队列';
+        state.modal.querySelector('[data-action="retry"]').disabled = !exportSupported || running;
+        state.modal.querySelector('[data-action="queue-add"]').disabled = !exportSupported || running;
+        const mismatch = queueRangeMismatch();
+        state.modal.querySelector('[data-action="queue-run"]').disabled = !state.queryQueue.length || running || mismatch;
+        state.modal.querySelector('[data-action="workbench-save"]').textContent = mismatch ? '保存旧队列到工作台' : '保存到工作台并打开';
+        state.modal.querySelector('[data-action="queue-package"]').textContent = mismatch ? '下载旧队列 ZIP 备份' : '下载整个队列 ZIP 备份';
+        state.modal.querySelector('[data-action="queue-clear"]').disabled = !state.queryQueue.length || running;
+        for (const action of ['detect', 'close', 'history-load', 'history-refresh', 'consultations', 'sessions', 'messages', 'manifest', 'package', 'queue-package', 'workbench-save']) state.modal.querySelector(`[data-action="${action}"]`).disabled = running;
+        state.modal.querySelector('[data-role="history"]').disabled = running;
+        state.modal.querySelector('[data-action="history-load"]').disabled = running || !state.modal.querySelector('[data-role="history"]').value;
+        state.modal.querySelector('[data-action="package"]').disabled = running || !state.currentBatchId;
+        state.modal.querySelector('[data-action="queue-package"]').disabled = running || !state.queryQueue.length;
+        state.modal.querySelector('[data-action="workbench-save"]').disabled = running || !state.queryQueue.length;
+        state.modal.querySelector('[data-role="force-refresh"]').disabled = running;
+    }
+
+    function renderProgress() {
+        if (!state.modal || !state.progress) return;
+        const p = state.progress;
+        const silentText = p.silent ? ` ｜ 静默跳过 ${p.silent}` : '';
+        state.modal.querySelector('.sycm-exporter-summary').textContent = `明细 ${p.records}/${p.expected} ｜ 本轮会话 ${p.completed}/${p.total} ｜ 成功 ${p.success} ｜ 空 ${p.empty} ｜ 失败 ${p.failed} ｜ 缓存 ${p.cache}${silentText} ｜ 消息 ${p.messages}（完成后全量校验）`;
+    }
+
+    async function refreshSummary(preloadedSnapshot) {
+        if (!state.modal || !state.currentBatchId) return;
+        const batchId = state.currentBatchId;
+        const { batch, consultations, sessions, messages } = preloadedSnapshot || await readSnapshot(batchId);
+        if (!batch || !state.modal || batchId !== state.currentBatchId) return;
+        const summary = summarizeCompleteness(batch, consultations, sessions, messages);
+        const cacheHits = sessions.filter(session => session.cache_hit).length;
+        state.modal.querySelector('.sycm-exporter-summary').textContent = `记录 ${summary.saved_consultation_count}/${summary.platform_record_count} ｜ 聊天 ${summary.unique_chat_count} ｜ 缓存 ${cacheHits} ｜ 无聊天键 ${summary.no_chat_key_count} ｜ 成功 ${summary.success_count} ｜ 空 ${summary.empty_count} ｜ 失败 ${summary.failed_count} ｜ 未处理 ${summary.unprocessed_count} ｜ 消息 ${summary.saved_message_count} ｜ 数量异常 ${summary.message_mismatch_count}`;
+        if (summary.list_conflict_count) state.modal.querySelector('.sycm-exporter-summary').textContent += ` ｜ 明细冲突 ${summary.list_conflict_count}`;
+        if (summary.complete && batch.status === 'complete') setStatus(`本查询采集完成，可保存到工作台或下载 ZIP 备份。${summary.no_chat_key_count ? `其中 ${summary.no_chat_key_count} 条明细无聊天键（含静默下单或缺少关联字段），不代表都有聊天。` : ''}`);
+    }
+
+    function renderQuery(query) {
+        if (!state.modal) return;
+        const filters = [
+            query.params.accountId ? '客服筛选' : '',
+            query.params.itemId ? `商品 ${query.params.itemId}` : '',
+            query.params.buyerNick ? '买家筛选' : '',
+            query.params.cstStatus ? `状态代码 ${query.params.cstStatus}` : ''
+        ].filter(Boolean);
+        const pageLabel = PERFORMANCE_PAGES.find(page => page.key === query.pageKey)?.label || '';
+        state.modal.querySelector('.sycm-exporter-query').textContent = `${pageLabel} ｜ 店铺 ${query.shopId || '待核对'} ｜ 范围：${query.startDate} 至 ${query.endDate}${filters.length ? ` ｜ ${filters.join(' ｜ ')}` : ' ｜ 全部当前筛选'}`;
+        state.modal.querySelector('[data-action="consultations"]').textContent = query.pageKey === 'product' ? '商品咨询 CSV' : `${pageLabel.replace(/明细$/, '')}记录 CSV`;
+    }
+
+    function readCurrentContext() {
+        if (isBusy()) throw new ExporterError('busy', '运行期间不能替换当前任务；请先停止');
+        const currentPage = detectCurrentPerformancePage();
+        state.currentPage = currentPage;
+        state.currentQuery = null;
+        state.currentBatchId = '';
+        if (state.modal) {
+            state.modal.querySelector('.sycm-exporter-query').textContent = `当前页面：${currentPage.label} ｜ 正在读取当前查询…`;
+            state.modal.querySelector('.sycm-exporter-summary').textContent = '记录 0 ｜ 聊天 0 ｜ 无聊天键 0 ｜ 成功 0 ｜ 空 0 ｜ 失败 0 ｜ 消息 0';
+            state.modal.querySelector('[data-action="consultations"]').textContent = currentPage.key === 'product' ? '商品咨询 CSV' : `${currentPage.label.replace(/明细$/, '')}记录 CSV`;
+        }
+        if (!SUPPORTED_PAGE_KEYS.has(currentPage.key)) {
+            const apiResources = currentApiResources();
+            state.modal.querySelector('.sycm-exporter-query').textContent = `当前页面：${currentPage.label} ｜ 捕获同源接口结构 ${apiResources.length} 条 ｜ 尚未接入正式导出`;
+            setStatus(apiResources.length
+                ? '诊断信息已读取。请点击“下载诊断”交给工程师适配；当前不会导出业务数据。'
+                : '尚未捕获接口。请刷新页面或改变筛选条件让页面重新查询，然后再点“读取当前查询”。', !apiResources.length);
+            renderControls();
+            return null;
+        }
+        const query = detectExportQuery(currentPage.key);
+        state.currentQuery = query;
+        state.currentBatchId = query.batchId;
+        renderQuery(query);
+        renderQueue();
+        setStatus(`已读取${currentPage.label}查询，可开始采集。`);
+        renderControls();
+        return query;
+    }
+
+    function stepFeedback(action, message, error = false) {
+        const banner = state.modal?.querySelector('[data-feedback="' + action + '"]');
+        if (!banner) return;
+        banner.textContent = message;
+        banner.dataset.state = error ? 'error' : 'success';
+        banner.hidden = !message;
+    }
+
+    function attachActions() {
+        const action = (name, handler) => {
+            state.modal.querySelector(`[data-action="${name}"]`).onclick = async () => {
+                try { await handler(); } catch (error) {
+                    if (name === 'detect' || name === 'queue-add') stepFeedback(name, error.message, true);
+                    else setStatus(error.message, true);
+                } finally { renderControls(); }
+            };
+        };
+        action('close', async () => { if (isBusy()) return; state.modal.remove(); state.modal = null; });
+        action('detect', async () => {
+            stepFeedback('detect', '');
+            stepFeedback('queue-add', '');
+            const query = readCurrentContext();
+            if (!query) {
+                stepFeedback('detect', '未读取到可采集的查询，请确认当前明细页和筛选条件。', true);
+                return;
+            }
+            stepFeedback('detect', '✓ 已读取' + state.currentPage.label + '。下一步点“加入当前类别”。');
+            await refreshSummary();
+        });
+        action('start', async () => {
+            if (state.runningPromise && state.pauseRequested) {
+                state.pauseRequested = false;
+                state.phase = 'running';
+                setStatus('继续运行…');
+                renderControls();
+                return;
+            }
+            await runExport(false);
+        });
+        action('pause', async () => { state.pauseRequested = true; setStatus('将在当前请求结束后暂停…'); renderControls(); });
+        action('stop', async () => { state.queueStopRequested = true; state.stopRequested = true; state.pauseRequested = false; for (const controller of state.requestControllers) controller.abort(); setStatus('正在取消请求，等待已开始的本地保存完成…'); });
+        action('retry', async () => { await runExport(true); });
+        action('queue-add', async () => {
+            stepFeedback('queue-add', '');
+            stepFeedback('detect', '');
+            await addCurrentQueryToQueue();
+            stepFeedback('queue-add', '✓ ' + state.currentPage.label + '已加入队列。可继续添加类别，或运行队列。');
+        });
+        action('queue-run', runQueryQueue);
+        action('queue-clear', async () => { if (isBusy()) return; state.queryQueue = []; await persistQueue(); renderQueue(); renderControls(); setStatus('队列已清空；历史导出数据保留。'); });
+        action('diagnostic', async () => downloadDiagnostic());
+        action('consultations', () => exportSingle(0));
+        action('sessions', () => exportSingle(1));
+        action('messages', () => exportSingle(2));
+        action('manifest', () => exportSingle(3));
+        action('package', () => exportPackage(false));
+        action('queue-package', () => exportPackage(true));
+        action('workbench-save', () => exportPackage(true, true));
+        action('history-refresh', refreshHistory);
+        action('history-load', loadHistorySelection);
+        state.modal.querySelector('[data-role="history"]').onchange = renderControls;
+    }
+
+    async function refreshHistory() {
+        if (!state.modal || isBusy()) return;
+        const rows = (await dbAll('batches')).filter(batch => PAGE_ADAPTERS[batch.page_key]).sort((a, b) => compareAsc(cleanText(b.updated_at), cleanText(a.updated_at))).slice(0, 100);
+        if (!state.modal) return;
+        const select = state.modal.querySelector('[data-role="history"]');
+        select.replaceChildren();
+        const placeholder = document.createElement('option'); placeholder.value = ''; placeholder.textContent = '选择本机历史任务'; select.appendChild(placeholder);
+        for (const batch of rows) {
+            const option = document.createElement('option'); option.value = batch.id;
+            option.textContent = `${PERFORMANCE_PAGES.find(page => page.key === batch.page_key)?.label} ${batch.query_start_date}~${batch.query_end_date} 店铺${batch.shop_id || '旧版未分店'} [${batch.status}]`;
+            select.appendChild(option);
+        }
+        renderControls();
+    }
+
+    async function loadHistorySelection() {
+        if (isBusy()) throw new ExporterError('busy', '请先等待当前任务结束');
+        const id = state.modal?.querySelector('[data-role="history"]').value;
+        if (!id) { setStatus('先在下拉框选择已采集任务，再查看；当前采集结果不受影响。'); return; }
+        const batch = await dbGet('batches', id);
+        if (isBusy()) throw new ExporterError('busy', '任务已经开始，请结束后再切换历史任务');
+        if (!batch) throw new ExporterError('no_batch', '历史任务不存在');
+        state.currentQuery = { pageKey: batch.page_key, source: batch.source, path: PAGE_ADAPTERS[batch.page_key].path, params: { ...batch.query_params }, signature: batch.query_signature, startDate: batch.query_start_date, endDate: batch.query_end_date, batchId: batch.id, shopId: batch.shop_id || '' };
+        state.currentPage = PERFORMANCE_PAGES.find(page => page.key === batch.page_key);
+        state.currentBatchId = batch.id;
+        renderQuery(state.currentQuery);
+        setStatus('已载入历史任务，可下载；旧版结果也将按新版完整性规则复核。');
+        await refreshSummary();
+        renderControls();
+    }
+
+    function openPanel() {
+        if (state.modal) return;
+        addStyles();
+        const modal = document.createElement('div');
+        modal.id = 'sycm-product-chat-exporter-modal';
+        modal.innerHTML = panelHtml();
+        document.body.appendChild(modal);
+        state.modal = modal;
+        attachActions();
+        renderQueue();
+        renderControls();
+        try {
+            if (isBusy()) { if (state.currentQuery) renderQuery(state.currentQuery); renderProgress(); }
+            else { const query = readCurrentContext(); if (query) refreshSummary().catch(() => {}); }
+        } catch (error) {
+            setStatus(error.message, true);
+        }
+        restoreQueue().then(refreshHistory).catch(error => setStatus(error.message, true));
+    }
+
+    function isTargetPage(locationLike) {
+        const current = locationLike || location;
+        const pathname = String(current.pathname || '').replace(/\/+$/, '');
+        return current.hostname === 'sycm.taobao.com'
+            && pathname === '/qos/service/frame/performance/detail/new';
+    }
+
+    function bootstrap() {
+        installNetworkObserver();
+        const syncLaunchButton = () => {
+            const existing = document.getElementById('sycm-product-chat-exporter-launch');
+            if (!isTargetPage()) {
+                if (existing) existing.remove();
+                return;
+            }
+            if (!document.body || existing) return;
+            addStyles();
+            const button = document.createElement('button');
+            button.id = 'sycm-product-chat-exporter-launch';
+            button.textContent = '导出绩效聊天';
+            button.onclick = openPanel;
+            document.body.appendChild(button);
+        };
+        syncLaunchButton();
+        // Lightweight route hooks instead of subtree MutationObserver on document.documentElement
+        window.addEventListener('hashchange', syncLaunchButton);
+        window.addEventListener('popstate', syncLaunchButton);
+        window.setInterval(syncLaunchButton, 2000);
+    }
+
+    return {
+        bootstrap,
+        _test: {
+            queryFromUrl,
+            panelHtml,
+            queueCoverage,
+            assertQueueRange,
+            stopAtSafePoint,
+            stableHash,
+            csvEscape,
+            compareAsc,
+            normalizeDate,
+            normalizeTimestamp,
+            isSilentAccount,
+            buildDataId,
+            buildLostDataId,
+            buildChatKey,
+            buildConsultationId,
+            extractUrls,
+            extractProductId,
+            inferMessageType,
+            normalizeConsultation,
+            normalizeLostRecord,
+            normalizePerformanceRecord,
+            isSellerName,
+            inferBuyerRaw,
+            normalizeMessage,
+            buildBatchMessageId,
+            collectPaginatedRows,
+            collectProductPages,
+            auditProductPages,
+            summarizeCompleteness,
+            isAllowedRequestUrl,
+            validateHttpStatus,
+            validateApiPayload,
+            isTargetPage,
+            detectPageFromSignals,
+            sanitizeDiagnosticValue,
+            sanitizeRequestParameters,
+            describeRequestBody,
+            summarizeApiResources,
+            summarizeDataResources,
+            describeDiagnosticSchema,
+            canonicalCacheMessages,
+            materializeCacheMessages,
+            cacheReusable,
+            cacheFromSession,
+            selectActiveSnapshot,
+            scopeQuery,
+            savedQuery,
+            buildZip,
+            updateCrc32Bytes,
+            makeExportFiles,
+            makeManifest,
+            packageName,
+            sortQueueQueries,
+            calculateWorkerCount,
+            shouldVerifyInitialEmptyChats,
+            SessionWriteBuffer,
+            AdaptivePacer,
+            assertAllowedUrl: typeof location === 'undefined' ? null : assertAllowedUrl
+        }
+    };
+});

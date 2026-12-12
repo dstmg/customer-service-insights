@@ -1,0 +1,1 @@
+{"name":"customer-insights-workbench","private":true,"type":"module","scripts":{"test":"node --test tests/workbench.test.js"},"devDependencies":{"playwright":"^1.58.0"}}

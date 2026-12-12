@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>客服洞察 · 运营之旅</title><link rel="icon" href="icons/icon-32.png"><link rel="stylesheet" href="style.css"></head>
+<body>
+<header class="page-head">
+  <div class="heading"><div><h1>店铺客服洞察 <span>· 经营分析工作台</span></h1><p id="subtitle">从真实聊天出发，找到值得改进的经营问题</p></div><div class="head-actions"><span class="edition">运营之旅 / 0.9.1</span></div></div>
+  <nav id="tabs" aria-label="分析主题"><button data-tab="overview" class="active">核心趋势</button><button data-tab="needs">买家需求</button><button data-tab="lost">成交与流失</button><button data-tab="service">客服复盘</button><button data-tab="product">商品与售后</button><button data-tab="data">数据管理</button></nav>
+</header>
+<main>
+  <section class="toolbar" aria-label="筛选和导入">
+    <label class="search-group"><span>聊天内容</span><input id="search" placeholder="搜索买家问题 / 回复"><button id="search-go">搜索</button></label>
+    <div class="filter-group"><label class="period" title="导出数据的覆盖范围"><span>▦</span><span id="period">尚未导入数据</span></label><select id="staff" aria-label="客服筛选"><option value="">全部客服</option></select></div>
+    <div class="toolbar-end"><a class="collect-link" href="https://sycm.taobao.com/qos/service/frame/performance/detail/new" target="_blank" rel="noopener">去生意参谋采集</a><button id="receive-collection" hidden>接收采集数据</button><button id="import-button">导入 ZIP 备份</button><input id="zip-input" type="file" accept=".zip" multiple hidden><button id="local-ai-open" class="primary">导出聊天分析包</button></div>
+  </section>
+  <div id="status" role="status" hidden></div>
+  <section id="empty" class="empty"><div class="empty-symbol">▥</div><h2>把聊天记录，变成经营线索</h2><p>先去生意参谋完成采集，点击“保存到工作台”；也可导入已有 ZIP 备份。</p><button id="empty-import" class="primary">选择本机 ZIP 数据包</button><p class="small">文件在本机解析与保存。可导出分析任务交给本机 AI 工具。</p></section>
+  <div id="workspace" hidden>
+    <section id="overview" class="tab-panel">
+      <h2 class="section-heading">核心趋势 <span id="scope-label"></span></h2>
+      <div class="section-actions"><button id="all-categories">全部类别</button><span id="analysis-category" class="muted">分析范围：全部类别</span></div><div id="metrics" class="metrics" aria-label="选择趋势指标"></div>
+      <div class="chart-tools"><span id="chart-caption"></span><div><button id="chart-mode" class="text-button">⌁ 折线趋势</button><button id="chart-values" class="soft selected" aria-pressed="true">▣ 数据值</button></div></div>
+      <div id="chart" class="chart" aria-label="每日趋势"></div>
+      <details class="chart-table"><summary>查看逐日数值</summary><div id="daily-table"></div></details>
+      <p class="footnote">按导出日期范围补齐日期；历史视图中“—”为未完整覆盖的日期；0为已覆盖但无记录，不代表平台之外没有活动。聊天键按日期、买家与客服等字段形成，不等于独立买家。</p>
+      <section class="below-grid"><div><h2>买家关注线索 <span>文本规则初筛 · 排除平台提醒</span></h2><div id="topic-bars"></div></div><div><h2>先看这些 <span>数据与分析入口</span></h2><div id="attention"></div></div></section>
+    </section>
+    <section id="needs" class="tab-panel" hidden><h2>买家需求 <span>关键词只提供线索；已排除规则识别的平台通知，点击核对原句</span></h2><div id="needs-topics" class="topic-list"></div></section>
+    <section id="lost" class="tab-panel" hidden><h2>成交与流失 <span>保留平台分类，不据分类推断原因</span></h2><div id="outcome-summary" class="summary-lines"></div><div class="section-actions"><button data-filter="transaction">查看成交关联聊天</button><button data-filter="lost">查看流失关联聊天</button><button data-filter="">查看全部聊天</button></div></section>
+    <section id="service" class="tab-panel" hidden><h2>客服复盘 <span>按真实接待记录分组，不生成未经验证的绩效评分</span></h2><div id="staff-table"></div></section>
+    <section id="product" class="tab-panel" hidden><h2>商品与售后 <span>明细统计与聊天证据分别展示</span></h2><h3>咨询商品</h3><div id="product-table"></div><h3>售后原因 · 平台原字段</h3><div id="refund-table"></div></section>
+        <section id="data" class="tab-panel" hidden><div class="section-actions"><select id="history-select" aria-label="历史批次"><option value="">选择已保存批次</option></select><button id="history-open">打开历史批次与报告</button><button id="history-merge">合并本店历史（去重）</button><input id="history-start" type="date" aria-label="历史开始日期"><input id="history-end" type="date" aria-label="历史结束日期"><button id="history-range">查看此日期范围</button></div><h3>按月对照 · 明细条数与完整覆盖天数</h3><div id="history-months"></div><h2>数据完整性 <span>导出完成与聊天可分析覆盖率是两件事</span></h2><div id="coverage-table"></div><p class="footnote">完整性来自实际文件与导出清单交叉核对；未进行平台在线对账。缺少聊天键、静默下单和空聊天会分别保留。</p><div class="section-actions"><button id="clear-data">清除当前工作区（历史保留）</button><span class="muted">分享插件请使用干净安装包，其他人自行导入数据、填写密钥。</span></div></section>
+    <section class="conversation-section">
+      <div class="list-head"><div><h2>聊天证据 <span id="chat-count"></span></h2><p id="list-scope" class="muted">跨六类明细去重，可按主题、类别、客服与内容筛选</p></div><button id="reset-filter">清除筛选</button></div>
+      <div class="evidence-tools"><label><input id="select-page" type="checkbox"> 全选本页</label><span id="selection-count">已选 0 段</span><button id="clear-selection" class="text-button">清空选择</button><span id="filter-name"></span></div>
+      <div id="chat-table"></div><div class="pagination"><label>每页 <select id="chat-page-size" aria-label="每页会话数"><option>15</option><option>100</option><option>200</option><option>500</option></select> 条</label><button id="prev">上一页</button><span id="page-label"></span><button id="next">下一页</button></div>
+    </section>
+  </div>
+</main>
+<dialog id="chat-dialog"><div class="dialog-head"><div><h2 id="chat-title">聊天证据</h2><p id="chat-meta"></p></div><button data-close="chat-dialog" aria-label="关闭聊天">×</button></div><div id="chat-messages"></div></dialog>
+<dialog id="local-ai-dialog"><div class="dialog-head"><h2>交给本机 AI 工具分析</h2><button data-close="local-ai-dialog" aria-label="关闭本机分析">×</button></div><p class="muted">选择范围，下载任务 JSON 和复制提示词，再把文件交给分析工具生成报告。</p><label class="local-scope-label">分析范围<select id="local-scope"><option value="selected">已选聊天</option><option value="filtered">当前筛选中的全部含消息聊天</option></select></label><p id="local-scope-info"></p><details id="local-preview-details"><summary>按批查看脱敏内容</summary><label>预览批次 <select id="local-preview-batch"></select></label><pre id="local-preview"></pre></details><p class="small">仅导出脱敏文本、关联商品/评价/售后字段与统计。原始图片不下载；长聊天有截取。请复查预览中的经营及个人信息。</p><div class="section-actions"><button id="local-task-download" class="primary">下载任务并复制提示词</button><p id="local-export-status" role="status" hidden></p></div></dialog>
+<script type="module" src="app.js"></script>
+</body></html>
