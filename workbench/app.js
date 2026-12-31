@@ -1,5 +1,6 @@
+import {checkZipSize} from './zip.js';
 import {inboxList,inboxRemove} from './inbox.js';
-import {saveSnapshot,listSnapshots} from './history-store.js';
+import {saveSnapshot,listSnapshots,getSnapshot,hasSnapshot,listMetadata,archiveId,expandArchive} from './history-store.js';
 import {datasetFingerprint} from './local-ai.js';
 import {PAGES,TOPICS,categoryRecords,dailyCounts} from './core.js';
 const $=id=>document.getElementById(id),fmt=n=>Number(n).toLocaleString('zh-CN');
@@ -10,13 +11,15 @@ const searchIndex=new WeakMap();
 function searchText(chat){if(!searchIndex.has(chat))searchIndex.set(chat,chat.messages.map(m=>m.text).join('\n').toLowerCase());return searchIndex.get(chat);}
 function importInWorker(buffer){return new Promise((resolve,reject)=>{
   const worker=new Worker(new URL('./import-worker.js',import.meta.url),{type:'module'});
-  worker.onmessage=({data})=>{if(data.progress){status(`正在本机校验文件 ${data.progress.done}/${data.progress.total}…`);return;}worker.terminate();data.error?reject(Error(data.error)):resolve(data.data);};
+  worker.onmessage=({data})=>{if(data.stage){status(data.stage);return;}if(data.progress){const {done,total,bytes,size}=data.progress;status('正在校验 '+done+'/'+total+' 个文件 · '+Math.ceil(bytes/1048576)+' / '+Math.ceil(size/1048576)+' MiB');return;}worker.terminate();data.error?reject(Error(data.error)):resolve(data.data);};
   worker.onerror=()=>{worker.terminate();reject(Error('本地解析进程异常，请重新导入'));};
   worker.postMessage(buffer,buffer instanceof ArrayBuffer?[buffer]:[]);
 });}
 
 function openDb(){return dbPromise??=new Promise((resolve,reject)=>{const req=indexedDB.open('journey-customer-insights',1);req.onupgradeneeded=()=>req.result.createObjectStore('local');req.onsuccess=()=>resolve(req.result);req.onerror=()=>reject(req.error);});}
 async function store(key,value){
+  const snapshotId=archiveId(value?.data);
+  if(snapshotId)value={...value,data:null,snapshotId};
   const db=await openDb();
   return new Promise((resolve,reject)=>{
     const tx=db.transaction('local','readwrite'),objects=tx.objectStore('local');let failure,nextRevision=workspaceRevision;
@@ -85,7 +88,37 @@ function renderChats(){if(!state.data)return;$('analysis-category').textContent=
   $('select-page').disabled=state.busy||!eligible.length;
 }
 function showChat(id,index){const c=state.data.chats.find(c=>c.id===id);if(!c)return;$('chat-title').textContent=`${id} · ${c.categories.map(p=>PAGES[p]).join(' / ')}`;$('chat-meta').textContent=`${c.date} · ${c.staff} · ${c.messages.length} 条消息`;$('chat-messages').innerHTML=c.messages.length?c.messages.map((m,i)=>`<div class="message ${m.sender_role==='seller'?'seller':''} ${i===index?'highlight':''}" id="message-${i}"><div class="meta">${m.sender_role==='buyer'?'买家':m.sender_role==='seller'?'客服':'身份未确定'} · ${esc(m.timestamp||m.timestamp_raw||'时间未提供')} · M${String(i+1).padStart(3,'0')}</div><div class="text">${esc(m.text||`[${m.message_type||'非文本消息'}]`)}</div></div>`).join(''):'<p class="muted">平台返回空聊天，暂无消息可分析。</p>';if(!$('chat-dialog').open)$('chat-dialog').showModal();if(index!==undefined)setTimeout(()=>$('message-'+index)?.scrollIntoView({block:'center'}),0);}
-async function importFile(file){if(!file||state.busy)return;busy(true);status('正在本机读取与校验数据包…');try{if(file.size>150*1024*1024)throw Error('数据包超过 150MB');const data=await importInWorker(await file.arrayBuffer());await saveSnapshot({data:state.data,reports:state.reports,localJobs:state.localJobs,revision:workspaceRevision});const id=await datasetFingerprint(data);const existing=(await listSnapshots()).find(x=>x.id===id);if(existing){status('这份数据已经导入，当前视图保留。可在历史批次中打开。');await refreshHistory();return 'duplicate';}await saveSnapshot({data,reports:[],localJobs:[]});await store('workspace',{data,reports:[],localJobs:[]});state.data=data;state.localJobs=[];state.pendingLocal=null;if(!data.batches.some(b=>b.manifest.page_key===state.metric))state.metric=data.batches[0].manifest.page_key;state.reports=[];state.selected.clear();state.staff='';state.search='';state.category='';state.topic='';state.page=0;$('search').value='';populateStaff();renderData();switchTab('overview');status(`已导入 ${data.batches.length} 类明细，${fmt(data.chats.filter(c=>c.messages.length).length)} 段含消息聊天。${data.warnings.length?data.warnings.join('；'):'文件校验通过；未进行平台在线对账。'}`,data.warnings.length>0);return true;}catch(e){status('导入失败：'+e.message+'。原有数据未替换。',true);return false;}finally{busy(false);$('zip-input').value='';renderChats();}}
+async function importFile(file){
+  if(!file||state.busy)return;
+  busy(true);
+  status('正在本机读取与校验数据包…');
+  try{
+    checkZipSize(file.size);
+    const result=await importInWorker(file);
+    const {packed,id}=result;
+    if(await hasSnapshot(id)){
+      status('这份数据已经导入，当前视图保留。可在历史批次中打开。');
+      await refreshHistory();
+      return 'duplicate';
+    }
+    status('文件校验通过，正在保存到本机…');
+    await saveSnapshot({data:state.data,reports:state.reports,localJobs:state.localJobs,revision:workspaceRevision});
+    const data=packed?await expandArchive(packed,id):result.data;
+    const workspace={data,reports:[],localJobs:[]};
+    await saveSnapshot(workspace,id,packed);
+    await store('workspace',workspace);
+    state.data=data;state.localJobs=[];state.pendingLocal=null;
+    if(!data.batches.some(b=>b.manifest.page_key===state.metric))state.metric=data.batches[0].manifest.page_key;
+    state.reports=[];state.selected.clear();state.staff='';state.search='';state.category='';state.topic='';state.page=0;
+    $('search').value='';populateStaff();renderData();switchTab('overview');
+    status(`已导入 ${data.batches.length} 类明细，${fmt(data.chats.filter(c=>c.messages.length).length)} 段含消息聊天。${data.warnings.length?data.warnings.join('；'):'文件校验通过；未进行平台在线对账。'}`,data.warnings.length>0);
+    return true;
+  }catch(e){
+    const message=e.name==='QuotaExceededError'?'本机空间不足，请保留 ZIP，腾出空间后重试':e.message;
+    status('导入失败：'+message+'。原有数据未替换。',true);
+    return false;
+  }finally{busy(false);$('zip-input').value='';renderChats();}
+}
 function populateStaff(){const names=[...new Set(state.data.chats.map(c=>c.staff))].sort();$('staff').innerHTML='<option value="">全部客服</option>'+names.map(s=>`<option>${esc(s)}</option>`).join('');}
 $('tabs').onclick=e=>{const b=e.target.closest('[data-tab]');if(b)switchTab(b.dataset.tab);};
 for(const id of ['import-button','empty-import'])$(id).onclick=()=>$('zip-input').click();$('zip-input').onchange=async e=>{const files=[...e.target.files];let failed=0;for(const file of files){const result=await importFile(file);if(result===false)failed++;}if(files.length>1)status(`已处理 ${files.length} 个数据包，失败 ${failed} 个。历史批次已保存，可合并本店历史。`,failed>0);};
@@ -173,24 +206,31 @@ function renderMonthlyHistory(){
   const months=[];let cursor=d.start.slice(0,7);while(cursor<=d.end.slice(0,7)){months.push(cursor);const [y,m]=cursor.split('-').map(Number);cursor=m===12?`${y+1}-01`:`${y}-${String(m+1).padStart(2,'0')}`;}
   $('history-months').innerHTML=table(['月份',...Object.values(PAGES)],months.map(month=>[month,...Object.keys(PAGES).map(p=>{const key=month+'|'+p,c=count=>fmt(count);return !coverage.has(key)&&!counts.has(key)?'— 未覆盖':`${c(counts.get(key)||0)} 条<span class="minor">完整覆盖 ${c(coverage.get(key)||0)} 天</span>`;})]));
 }
-async function refreshHistory(){const rows=await listSnapshots();const select=$('history-select'),previous=select.value;select.innerHTML='<option value="">选择已保存批次</option>'+rows.map(r=>`<option value="${esc(r.id)}">${esc(r.start)} ～ ${esc(r.end)} · ${esc(r.shop)}</option>`).join('');if(rows.some(r=>r.id===previous))select.value=previous;}
-$('history-open').onclick=async()=>{if(state.busy||!$('history-select').value)return;busy(true);try{await saveSnapshot({data:state.data,reports:state.reports,localJobs:state.localJobs,revision:workspaceRevision});const row=(await listSnapshots()).find(r=>r.id===$('history-select').value);if(!row)throw Error('批次不存在');await store('workspace',row.workspace);state.data=row.workspace.data;state.reports=row.workspace.reports||[];state.localJobs=row.workspace.localJobs||[];state.selected.clear();state.staff='';state.search='';state.topic='';state.category='';state.page=0;$('search').value='';populateStaff();renderData();status('已打开历史快照，可查看当时的聊天和明细。');}catch(e){status(e.message,true);}finally{busy(false);}};
+async function refreshHistory(){const rows=await listMetadata();const select=$('history-select'),previous=select.value;select.innerHTML='<option value="">选择已保存批次</option>'+rows.map(r=>`<option value="${esc(r.id)}">${esc(r.start)} ～ ${esc(r.end)} · ${esc(r.shop)}</option>`).join('');if(rows.some(r=>r.id===previous))select.value=previous;}
+$('history-open').onclick=async()=>{if(state.busy||!$('history-select').value)return;busy(true);try{await saveSnapshot({data:state.data,reports:state.reports,localJobs:state.localJobs,revision:workspaceRevision});const row=await getSnapshot($('history-select').value);if(!row)throw Error('批次不存在');await store('workspace',row.workspace);state.data=row.workspace.data;state.reports=row.workspace.reports||[];state.localJobs=row.workspace.localJobs||[];state.selected.clear();state.staff='';state.search='';state.topic='';state.category='';state.page=0;$('search').value='';populateStaff();renderData();status('已打开历史快照，可查看当时的聊天和明细。');}catch(e){status(e.message,true);}finally{busy(false);}};
 async function activateHistory(data){
   await saveSnapshot({data:state.data,reports:state.reports,localJobs:state.localJobs,revision:workspaceRevision});
-  const id=await datasetFingerprint(data),existing=(await listSnapshots()).find(r=>r.id===id);
+  const id=await datasetFingerprint(data),existing=await getSnapshot(id);
   const workspace=existing?.workspace||{data,reports:[],localJobs:[]};await store('workspace',workspace);
   state.data=workspace.data;state.reports=workspace.reports||[];state.localJobs=workspace.localJobs||[];state.selected.clear();state.staff='';state.search='';state.topic='';state.category='';state.page=0;$('search').value='';populateStaff();renderData();
   $('history-start').value=data.start;$('history-end').value=data.end;status(`已按唯一标识合并历史。当前范围 ${data.start} 至 ${data.end}。`);
 }
-$('history-merge').onclick=async()=>{if(state.busy||!state.data)return;busy(true);try{await saveSnapshot({data:state.data,reports:state.reports,localJobs:state.localJobs,revision:workspaceRevision});const rows=(await listSnapshots()).filter(r=>r.shop===state.data.shop&&!r.workspace.data.isMergedHistory);await activateHistory(await importInWorker({history:{datasets:rows.map(r=>r.workspace.data)}}));}catch(e){status('历史合并失败：'+e.message,true);}finally{busy(false);}};
-$('history-range').onclick=async()=>{if(state.busy||!state.data)return;busy(true);try{const rows=(await listSnapshots()).filter(r=>r.shop===state.data.shop&&!r.workspace.data.isMergedHistory);await activateHistory(await importInWorker({history:{datasets:rows.map(r=>r.workspace.data),start:$('history-start').value,end:$('history-end').value}}));}catch(e){status('日期视图未切换：'+e.message,true);}finally{busy(false);}};
+$('history-merge').onclick=async()=>{if(state.busy||!state.data)return;busy(true);try{await saveSnapshot({data:state.data,reports:state.reports,localJobs:state.localJobs,revision:workspaceRevision});const rows=(await listSnapshots(state.data.shop)).filter(r=>r.shop===state.data.shop&&!r.workspace.data.isMergedHistory);await activateHistory(await importInWorker({history:{datasets:rows.map(r=>r.workspace.data)}}));}catch(e){status('历史合并失败：'+e.message,true);}finally{busy(false);}};
+$('history-range').onclick=async()=>{if(state.busy||!state.data)return;busy(true);try{const rows=(await listSnapshots(state.data.shop)).filter(r=>r.shop===state.data.shop&&!r.workspace.data.isMergedHistory);await activateHistory(await importInWorker({history:{datasets:rows.map(r=>r.workspace.data),start:$('history-start').value,end:$('history-end').value}}));}catch(e){status('日期视图未切换：'+e.message,true);}finally{busy(false);}};
 let receivingInbox=false;
 async function receiveCollection(){
   const jobs=await inboxList();$('receive-collection').hidden=!jobs.length;
   if(!jobs.length||state.busy||receivingInbox||$('local-ai-dialog').open)return;
   receivingInbox=true;
-  try{for(const job of jobs){const result=await importFile(new File([job.blob],job.name,{type:'application/zip'}));if(result===true||result==='duplicate')await inboxRemove(job);else{status('采集数据已送达但校验未通过，传输包仍保留，可再次接收或下载ZIP备份排查。',true);break;}}}finally{receivingInbox=false;$('receive-collection').hidden=!(await inboxList()).length;}
+  try{for(const job of jobs){const result=await importFile(new File([job.blob],job.name,{type:'application/zip'}));if(result===true||result==='duplicate')await inboxRemove(job);else{status($('status').textContent+' 传输包已保留，可再次接收。',true);break;}}}finally{receivingInbox=false;$('receive-collection').hidden=!(await inboxList()).length;}
 }
 $('receive-collection').onclick=()=>receiveCollection().catch(e=>status('接收采集数据失败：'+e.message,true));
 if(globalThis.chrome?.runtime?.onMessage)chrome.runtime.onMessage.addListener(message=>{if(message?.kind==='journey-inbox-ready')receiveCollection().catch(e=>status(e.message,true));});
-async function init(){busy(true);try{const saved=await read('workspace');if(saved?.data){state.data=saved.data;state.reports=saved.reports||[];state.localJobs=saved.localJobs||[];populateStaff();renderData();status('已恢复本机数据；不会自动发送 AI 请求。');}}catch(e){status('本机数据读取失败：'+e.message,true);}finally{busy(false);receiveCollection().catch(e=>status('接收采集数据失败：'+e.message,true));}}init();
+async function init(){busy(true);try{const saved=await read('workspace');
+    if(saved?.snapshotId){
+      status('正在打开本机大包…');
+      const row=await getSnapshot(saved.snapshotId);
+      if(!row)throw Error('历史批次不存在，请重新导入 ZIP');
+      saved.data=row.workspace.data;
+    }
+    if(saved?.data){state.data=saved.data;state.reports=saved.reports||[];state.localJobs=saved.localJobs||[];populateStaff();renderData();status('已恢复本机数据；不会自动发送 AI 请求。');}}catch(e){status('本机数据读取失败：'+e.message,true);}finally{busy(false);receiveCollection().catch(e=>status('接收采集数据失败：'+e.message,true));}}init();

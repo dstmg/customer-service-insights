@@ -1,7 +1,38 @@
+import {encodedStream} from './packed-data.js';
 import {PAGES,buildAiPayload,categoryRecords,redactText} from './core.js';
 
-async function sha(value){const bytes=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(JSON.stringify(value)));return [...new Uint8Array(bytes)].map(v=>v.toString(16).padStart(2,'0')).join('');}
-export async function datasetFingerprint(data){return sha([data.shop,data.start,data.end,data.batches.map(b=>[b.manifest.page_key,b.records]),data.chats.map(c=>[c.key,c.id,c.categories,c.messages.map(m=>[m.global_message_id,m.timestamp,m.sender_role,m.text])])]);}
+// Preserve the exact 0.9.2 JSON representation without joining all messages into one string.
+function* fingerprintParts(data){
+  yield JSON.stringify([data.shop,data.start,data.end]).slice(0,-1)+',[';
+  let comma='';
+  for(const batch of data.batches){
+    yield comma+'['+JSON.stringify(batch.manifest.page_key)+',[';
+    for(let i=0;i<batch.records.length;i++)yield (i?',':'')+JSON.stringify(batch.records[i]);
+    yield ']]';comma=',';
+  }
+  yield '],[';comma='';
+  for(const c of data.chats){
+    yield comma+JSON.stringify([c.key,c.id,c.categories]).slice(0,-1)+',[';
+    for(let i=0;i<c.messages.length;i++){
+      const m=c.messages[i];
+      yield (i?',':'')+JSON.stringify([m.global_message_id,m.timestamp,m.sender_role,m.text]);
+    }
+    yield ']]';comma=',';
+  }
+  yield ']]';
+}
+async function digest(blob){
+  const bytes=await crypto.subtle.digest('SHA-256',await blob.arrayBuffer());
+  return [...new Uint8Array(bytes)].map(v=>v.toString(16).padStart(2,'0')).join('');
+}
+export async function datasetFingerprint(data){
+  const payload=await new Response(encodedStream(fingerprintParts(data))).blob();
+  if(payload.size<=512*1024*1024)return digest(payload);
+  // Beyond legacy limits, bound the input to each Web Crypto call.
+  const parts=['large-v1',payload.size],step=8*1024*1024;
+  for(let at=0;at<payload.size;at+=step)parts.push(await digest(payload.slice(at,at+step)));
+  return digest(new Blob([JSON.stringify(parts)]));
+}
 
 export function crossContext(data,chats){
   const selected=new Set(chats.map(c=>c.key)),byChat=new Map();

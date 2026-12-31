@@ -2142,14 +2142,6 @@
         return arrayToCsv(sessions, columns);
     }
 
-    function messagesTextChunks(messages) {
-        const chunks = [];
-        for (let offset = 0; offset < messages.length; offset += 500) {
-            chunks.push(messages.slice(offset, offset + 500).map(message => JSON.stringify(message)).join('\n') + '\n');
-        }
-        return chunks;
-    }
-
     function makeManifest({ batch, consultations, sessions, messages }) {
         const summary = summarizeCompleteness(batch, consultations, sessions, messages);
         return {
@@ -2178,31 +2170,36 @@
 
     const TEXT_ENCODER = new TextEncoder();
 
-    function encodeChunks(chunks) {
-        return chunks.map(text => TEXT_ENCODER.encode(text));
-    }
-
     function makeExportFiles(data, selectedIndex) {
         const { batch } = data;
         const manifest = makeManifest(data);
         const date = exportDatePart(batch);
         const prefix = exportPrefix(batch);
         const recordPrefix = batch.page_key === 'product' ? 'sycm_product_consultations' : `${prefix}_records`;
-        const makeTextFile = (name, text, mime = 'text/plain;charset=utf-8') => {
-            const bytes = TEXT_ENCODER.encode(text);
-            return { name, bytesChunks: [bytes], size: bytes.byteLength, blob: new Blob([bytes], { type: mime }) };
+        const file = (name, parts, type) => {
+            const blob = new Blob(parts, {type});
+            return {name, blob, size: blob.size};
         };
-        // Factories defer CSV/JSONL serialization until that file is actually requested.
+        function csv(name, rows, format) {
+            const parts = [];
+            for (let i = 0; i < rows.length || i === 0; i += 2000) {
+                const chunk = format(rows.slice(i, i + 2000));
+                parts.push(new Blob([i ? chunk.slice(chunk.indexOf('\r\n')) : chunk]));
+            }
+            return file(name, parts, 'text/csv;charset=utf-8');
+        }
         const factories = [
-            () => makeTextFile(`${recordPrefix}_${date}.csv`, consultationCsv(data.consultations)),
-            () => makeTextFile(`${prefix}_chat_sessions_${date}.csv`, sessionCsv(data.sessions)),
+            () => csv(recordPrefix + '_' + date + '.csv', data.consultations, consultationCsv),
+            () => csv(prefix + '_chat_sessions_' + date + '.csv', data.sessions, sessionCsv),
             () => {
-                const chunks = encodeChunks(messagesTextChunks(data.messages));
-                return { name: `${prefix}_messages_${date}.jsonl`, bytesChunks: chunks,
-                    size: chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0),
-                    blob: new Blob(chunks, { type: 'application/x-ndjson;charset=utf-8' }) };
+                const parts = [];
+                for (let i = 0; i < data.messages.length; i += 500) {
+                    const lines = data.messages.slice(i, i + 500).map(m => JSON.stringify(m));
+                    parts.push(new Blob([lines.join('\n'), '\n']));
+                }
+                return file(prefix + '_messages_' + date + '.jsonl', parts, 'application/x-ndjson;charset=utf-8');
             },
-            () => makeTextFile(`${prefix}_export_manifest_${date}.json`, JSON.stringify(manifest, null, 2) + '\n')
+            () => file(prefix + '_export_manifest_' + date + '.json', [JSON.stringify(manifest, null, 2), '\n'], 'application/json;charset=utf-8')
         ];
         const selected = selectedIndex === undefined ? factories : [factories[selectedIndex]];
         if (selected.some(factory => !factory)) throw new ExporterError('invalid_export', '未知下载文件类型');
@@ -2280,7 +2277,21 @@
         return (crc ^ 0xffffffff) >>> 0;
     }
 
-    // Standard ZIP STORE: zero external libraries, Slice-by-8 CRC32, zero 4ms timer clamping.
+    async function packEntry(file) {
+        const crc = await computeFileCrc32(file);
+        const blob = file.blob || new Blob(file.bytesChunks);
+        if (blob.size >= 1048576 && typeof CompressionStream === 'function' && typeof Response === 'function') {
+            let compressor;
+            try { compressor = new CompressionStream('deflate-raw'); }
+            catch { /* Older Chrome can still write a STORE entry. */ }
+            if (compressor) {
+                const packed = await new Response(blob.stream().pipeThrough(compressor)).blob();
+                if (packed.size < blob.size) return {name:file.name, size:blob.size, crc, method:8, blob:packed};
+            }
+        }
+        return {name:file.name, size:blob.size, crc, method:0, blob};
+    }
+
     async function buildZip(files) {
         if (files.length > 65535) throw new ExporterError('zip_limit', '文件过多，请按任务分包下载');
         const localParts = [], directory = [];
@@ -2292,17 +2303,17 @@
             const name = TEXT_ENCODER.encode(file.name);
             const fileSize = typeof file.size === 'number' ? file.size : file.blob.size;
             if (name.length > 65535 || fileSize > 0xffffffff || offset + fileSize + name.length + 30 > 0xffffffff) throw new ExporterError('zip_limit', '数据包超过4GB，请按任务分包下载');
-            const crc = await computeFileCrc32(file);
+            const entry = file.method === undefined ? await packEntry(file) : file;
+            const {crc, method, blob} = entry;
             const local = new Uint8Array(30), lv = new DataView(local.buffer);
             lv.setUint32(0, 0x04034b50, true); lv.setUint16(4, 20, true); lv.setUint16(6, 0x0800, true);
-            lv.setUint16(12, 33, true); lv.setUint32(14, crc, true); lv.setUint32(18, fileSize, true); lv.setUint32(22, fileSize, true); lv.setUint16(26, name.length, true);
+            lv.setUint16(8, method, true); lv.setUint16(12, 33, true); lv.setUint32(14, crc, true); lv.setUint32(18, blob.size, true); lv.setUint32(22, fileSize, true); lv.setUint16(26, name.length, true);
             const central = new Uint8Array(46), cv = new DataView(central.buffer);
             cv.setUint32(0, 0x02014b50, true); cv.setUint16(4, 20, true); cv.setUint16(6, 20, true); cv.setUint16(8, 0x0800, true);
-            cv.setUint16(14, 33, true); cv.setUint32(16, crc, true); cv.setUint32(20, fileSize, true); cv.setUint32(24, fileSize, true); cv.setUint16(28, name.length, true); cv.setUint32(42, offset, true);
-            if (Array.isArray(file.bytesChunks)) localParts.push(local, name, ...file.bytesChunks);
-            else localParts.push(local, name, file.blob);
+            cv.setUint16(10, method, true); cv.setUint16(14, 33, true); cv.setUint32(16, crc, true); cv.setUint32(20, blob.size, true); cv.setUint32(24, fileSize, true); cv.setUint16(28, name.length, true); cv.setUint32(42, offset, true);
+            localParts.push(local, name, blob);
             directory.push(central, name);
-            offset += 30 + name.length + fileSize;
+            offset += 30 + name.length + blob.size;
         }
         const directorySize = directory.reduce((sum, bytes) => sum + bytes.length, 0);
         if (offset + directorySize + 22 > 0xffffffff) throw new ExporterError('zip_limit', '数据包过大，请按任务分包下载');
@@ -2352,7 +2363,10 @@
                 }
                 const result = makeExportFiles(data);
                 const folder = packageName(data.batch, result.manifest.complete);
-                files.push(...result.files.map(file => ({ ...file, name: `${folder}/${file.name}` })));
+                setStatus('正在打包第 ' + (tasks.length + 1) + '/' + targets.length + ' 类明细和聊天…');
+                for (const file of result.files) {
+                    files.push(await packEntry({...file, name:folder + '/' + file.name}));
+                }
                 tasks.push({ batch_id: data.batch.id, folder, complete: result.manifest.complete, failed_count: result.manifest.failed_count, unprocessed_count: result.manifest.unprocessed_count });
                 setStatus(`已整理 ${tasks.length}/${targets.length} 个任务，正在生成本地数据包…`);
             }
@@ -2360,15 +2374,25 @@
             const complete = tasks.every(task => task.complete);
             const manifestBytes = TEXT_ENCODER.encode(JSON.stringify({ app_version: APP_VERSION, exported_at: new Date().toISOString(), complete, tasks }, null, 2));
             files.push({ name: '数据包清单.json', bytesChunks: [manifestBytes], size: manifestBytes.byteLength, blob: new Blob([manifestBytes]) });
+            const expanded = files.reduce((sum, file) => sum + file.size, 0);
+            if (toWorkbench && expanded > 1024 * 1024 * 1024) {
+                throw new ExporterError('zip_limit', '解压后超过 1 GiB（1024 MiB），请先下载整个队列备份，再按类别或日期分包导入工作台。');
+            }
             const blob = await buildZip(files);
             const name = queue ? `绩效队列_${new Date().toISOString().slice(0, 10)}_${complete ? '完整' : '不完整'}` : tasks[0].folder;
             if (toWorkbench) {
                 setStatus('数据包已整理，正在保存到本机工作台并打开…');
-                await window.__journeySendToWorkbench(blob, `${name}.zip`);
-                setStatus(complete ? '已保存到本机工作台并打开，可继续分析。' : '已保存现有数据并打开工作台；队列尚未采集完整，请在工作台核对覆盖情况。', !complete);
+                await window.__journeySendToWorkbench(blob, `${name}.zip`, (done, total) => {
+                    setStatus('正在传到工作台 ' + Math.ceil(done / 1048576) + ' / ' + Math.ceil(total / 1048576) + ' MiB，请保持本页打开…');
+                });
+                setStatus(complete ? '已传到工作台，请在工作台查看导入结果。' : '已保存现有数据并打开工作台；队列尚未采集完整，请在工作台核对覆盖情况。', !complete);
                 return;
             }
             downloadBlob(`${name}.zip`, blob);
+            if (expanded > 1024 * 1024 * 1024 || blob.size > 1024 * 1024 * 1024) {
+                setStatus('已请求下载完整备份。超过工作台 1 GiB（1024 MiB） 上限，请按类别或日期分包导入。', true);
+                return;
+            }
             setStatus(complete ? 'ZIP 已生成，浏览器已开始下载；下一步在客服分析工作台导入此 ZIP。' : '已下载不完整数据包；请查看包内清单，未采集或失败任务没有被隐去。', !complete);
         });
     }

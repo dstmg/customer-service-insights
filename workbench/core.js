@@ -1,43 +1,61 @@
 export const PAGES={reception:'接待',transaction:'成交',lost:'流失',quality:'质量',product:'商品',after_sale:'售后'};
 export const TOPICS=[['价格优惠',['优惠','便宜','价格','多少钱','太贵','有点贵','折扣','券']],['规格与适配',['尺寸','多大','规格','型号','适合','容量','几寸']],['发货与到货',['发货','到货','多久到','多久发','快递','物流','什么时候到']],['使用与操作',['怎么用','如何','使用','操作','温度','安装']],['品质与材质',['质量','材质','食品级','安全','不锈钢','漏','破损']],['退换与售后',['退款','退货','换货','售后','补发','坏了']],['生产日期与保质',['生产日期','保质期','新鲜','临期','什么日期']],['批量与开票',['发票','开票','对公','采购','批发','买20','买10','100公斤']]];
-const decoder=new TextDecoder('utf-8',{fatal:true});
-const text=b=>decoder.decode(b).replace(/^\uFEFF/,'');
-export function parseCsv(s){
-  const rows=[];let row=[],field='',quoted=false;
-  for(let i=0;i<s.length;i++) {const c=s[i];if(quoted){if(c==='"'&&s[i+1]==='"'){field+='"';i++;}else if(c==='"')quoted=false;else field+=c;}else if(c==='"'&&field==='')quoted=true;else if(c===','){row.push(field);field='';}else if(c==='\n'||c==='\r'){if(c==='\r'&&s[i+1]==='\n')i++;row.push(field);if(row.some(Boolean))rows.push(row);row=[];field='';}else field+=c;}
-  if(quoted)throw Error('CSV 引号未闭合');if(field||row.length){row.push(field);rows.push(row);}if(!rows.length)return [];
-  const headers=rows.shift();if(new Set(headers).size!==headers.length)throw Error('CSV 列名重复');
-  return rows.map((r,i)=>{if(r.length!==headers.length)throw Error(`CSV 第 ${i+2} 行列数异常`);return Object.fromEntries(headers.map((h,j)=>[h,r[j]]));});
+import {readZip} from './zip.js';
+export {readZip,crc32} from './zip.js';
+export function readExport(file,progress){
+  return readZip(file,progress,csvRows).then(parseExport);
 }
-const CRC_TABLE=Uint32Array.from({length:256},(_,n)=>{for(let k=0;k<8;k++)n=(n>>>1)^((n&1)?0xedb88320:0);return n>>>0;});
-export function crc32(bytes){let c=0xffffffff;for(let i=0;i<bytes.length;i++)c=CRC_TABLE[(c^bytes[i])&255]^(c>>>8);return(c^0xffffffff)>>>0;}
-export function isPlatformMessage(m){return /^(?:当前用户来自|系统提醒[：:]|请尽快回复，避免超时|请做好用户接待|买家正在向您提出|请注意平台、商家或物流公司|由 .+ 转交给 .+|领券提醒$|您有.+(?:待领取|权益待领取)$|商家的服务是否解决了您的问题|识别到您遇到售后问题|温馨提示：点击自助|若您需要开发票，可点此选择订单|订单号\s*[:：]|卖家努力备货中)/.test(m.text||'');}
-export async function readZip(buffer,onProgress=()=>{}){
-  if(buffer.byteLength>150*1024*1024)throw Error('数据包超过 150MB，请缩小导出范围');
-  const v=new DataView(buffer),all=new Uint8Array(buffer);let end=-1;
-  for(let p=buffer.byteLength-22;p>=Math.max(0,buffer.byteLength-65557);p--){if(v.getUint32(p,true)===0x06054b50&&p+22+v.getUint16(p+20,true)===buffer.byteLength){end=p;break;}}
-  if(end<0)throw Error('不是有效 ZIP 或文件下载不完整');
-  if(v.getUint16(end+4,true)||v.getUint16(end+6,true))throw Error('不支持分卷 ZIP');
-  const count=v.getUint16(end+10,true);let p=v.getUint32(end+16,true),total=0;const files=new Map();
-  if(count>200||count===65535)throw Error('文件数量超出上限或不支持 ZIP64');
-  for(let i=0;i<count;i++){
-    if(p+46>buffer.byteLength||v.getUint32(p,true)!==0x02014b50)throw Error('ZIP 目录损坏');
-    const flags=v.getUint16(p+8,true),method=v.getUint16(p+10,true),crc=v.getUint32(p+16,true),size=v.getUint32(p+24,true),packed=v.getUint32(p+20,true),nl=v.getUint16(p+28,true),xl=v.getUint16(p+30,true),cl=v.getUint16(p+32,true),offset=v.getUint32(p+42,true);
-    const name=text(all.slice(p+46,p+46+nl));p+=46+nl+xl+cl;
-    if(name.endsWith('/'))continue;
-    if(flags&1)throw Error('不支持加密 ZIP');if(![0,8].includes(method))throw Error('不支持此 ZIP 压缩方式');
-    if(name.split(/[\\/]/).includes('..')||/^[/\\]/.test(name)||files.has(name))throw Error('ZIP 含重复或不安全文件路径');
-    total+=size;if(total>200*1024*1024||size>100*1024*1024)throw Error('解压数据超过安全上限');
-    if(offset+30>buffer.byteLength||v.getUint32(offset,true)!==0x04034b50)throw Error('ZIP 文件头损坏');
-    const start=offset+30+v.getUint16(offset+26,true)+v.getUint16(offset+28,true);if(start+packed>buffer.byteLength)throw Error('ZIP 内容截断');
-    let bytes=all.slice(start,start+packed);
-    if(method===8){const stream=new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate-raw'));const reader=stream.getReader();const chunks=[];let length=0;try{for(;;){const {done,value}=await reader.read();if(done)break;length+=value.length;if(length>size||length>100*1024*1024)throw Error('解压数据大小异常');chunks.push(value);}}finally{await reader.cancel();}bytes=new Uint8Array(length);let at=0;for(const chunk of chunks){bytes.set(chunk,at);at+=chunk.length;}}
-    if(bytes.length!==size||crc32(bytes)!==crc)throw Error('ZIP 文件校验失败，请重新下载');
-    if(/\.(csv|jsonl|json)$/i.test(name))files.set(name,text(bytes));
-    onProgress(i+1,count);await new Promise(r=>setTimeout(r,0));
+
+function csvRows(){
+  const rows=[];
+  let headers,row=[],field='',quoted=false,pendingQuote=false;
+  function flush(){
+    row.push(field);field='';
+    if(row.some(Boolean)){
+      if(!headers){
+        headers=row;
+        if(new Set(headers).size!==headers.length)throw Error('CSV 列名重复');
+      }else{
+        if(row.length!==headers.length)throw Error('CSV 第 '+(rows.length+2)+' 行列数异常');
+        rows.push(Object.fromEntries(headers.map((h,i)=>[h,row[i]])));
+      }
+    }
+    row=[];
   }
-  return files;
+  return {
+    write(chunk){
+      let from=0;
+      for(let i=0;i<chunk.length;i++){
+        const c=chunk[i];
+        if(pendingQuote){
+          pendingQuote=false;
+          if(c==='"'){field+='"';from=i+1;continue;}
+          quoted=false;
+        }
+        if(c==='"' && (quoted || (!field && from===i))){
+          field+=chunk.slice(from,i);from=i+1;
+          if(quoted)pendingQuote=true;
+          else quoted=true;
+        }else if(!quoted && (c===','||c==='\n'||c==='\r')){
+          field+=chunk.slice(from,i);from=i+1;
+          if(c===','){row.push(field);field='';}
+          else flush();
+        }
+      }
+      field+=chunk.slice(from);
+    },
+    finish(){
+      if(quoted&&!pendingQuote)throw Error('CSV 引号未闭合');
+      if(field||row.length)flush();
+      return rows;
+    }
+  };
 }
+export function parseCsv(s){
+  if(Array.isArray(s))return s;
+  const parser=csvRows();parser.write(s);return parser.finish();
+}
+export function isPlatformMessage(m){return /^(?:当前用户来自|系统提醒[：:]|请尽快回复，避免超时|请做好用户接待|买家正在向您提出|请注意平台、商家或物流公司|由 .+ 转交给 .+|领券提醒$|您有.+(?:待领取|权益待领取)$|商家的服务是否解决了您的问题|识别到您遇到售后问题|温馨提示：点击自助|若您需要开发票，可点此选择订单|订单号\s*[:：]|卖家努力备货中)/.test(m.text||'');}
 export function parseExport(files){
   const batches=[],warnings=[];const manifestNames=[...files.keys()].filter(n=>/_export_manifest_.*\.json$/.test(n));
   if(!manifestNames.length)throw Error('未找到绩效导出清单，请导入原始任务或队列 ZIP');
@@ -48,7 +66,8 @@ export function parseExport(files){
     const recordName=names.find(n=>/_(records|consultations)_.*\.csv$/.test(n)),sessionName=names.find(n=>/_chat_sessions_.*\.csv$/.test(n)),messageName=names.find(n=>/_messages_.*\.jsonl$/.test(n));
     if(!recordName||!sessionName||!messageName)throw Error(`${PAGES[manifest.page_key]}缺少明细、会话或消息文件`);
     const records=parseCsv(files.get(recordName)),sessions=parseCsv(files.get(sessionName));
-    const messages=files.get(messageName).split(/\r?\n/).filter(l=>l.trim()).map(l=>JSON.parse(l));
+    const input=files.get(messageName);
+    const messages=Array.isArray(input)?input:input.split(/\r?\n/).filter(l=>l.trim()).map(l=>JSON.parse(l));
     const required=['明细记录ID','聊天键','采集状态'];if(records.length&&required.some(k=>!(k in records[0])))throw Error('明细字段不匹配');
     if(records.length!==manifest.saved_consultation_count||messages.length!==manifest.saved_message_count||sessions.length!==manifest.unique_chat_count)throw Error(`${PAGES[manifest.page_key]}实际条数与清单不符`);
     if(records.length!==manifest.platform_record_count||!manifest.complete)warnings.push(`${PAGES[manifest.page_key]}导出标记不完整`);
