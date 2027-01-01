@@ -1,19 +1,73 @@
 <!doctype html>
 <html lang="zh-CN">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>客服洞察 · 运营之旅</title><link rel="icon" href="icons/icon-32.png"><link rel="stylesheet" href="vendor/yz-controls.css"><link rel="stylesheet" href="style.css"></head>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>客服洞察 · 运营之旅</title><link rel="icon" href="icons/icon-32.png"><link rel="stylesheet" href="vendor/yz-controls.css"><link rel="stylesheet" href="style.css"><link rel="stylesheet" href="review.css"></head>
 <body>
 <header class="page-head">
-  <div class="heading"><div><h1><img src="icons/icon-48.png" width="32" height="32" alt="" style="vertical-align:middle;margin-right:10px">店铺客服洞察 <span>· 经营分析工作台</span></h1><p id="subtitle">从真实聊天出发，找到值得改进的经营问题</p></div><div class="head-actions yz-ui"><span class="edition">运营之旅 / 0.9.4</span><button class="yz-btn" id="show-guide" aria-haspopup="dialog">使用方法</button><span id="author"></span></div></div>
-  <nav id="tabs" aria-label="分析主题"><button data-tab="overview" class="active">核心趋势</button><button data-tab="needs">买家需求</button><button data-tab="lost">成交与流失</button><button data-tab="service">客服复盘</button><button data-tab="product">商品与售后</button><button data-tab="data">数据管理</button></nav>
+  <div class="heading"><div><h1><img src="icons/icon-48.png" width="32" height="32" alt="" style="vertical-align:middle;margin-right:10px">店铺客服洞察 <span>· 经营分析工作台</span></h1><p id="subtitle">从真实聊天出发，找到值得改进的经营问题</p></div><div class="head-actions yz-ui"><button id="return-shop" class="yz-btn" title="关闭工作台并回到原来的绩效明细页">← 返回生意参谋</button><span class="edition">运营之旅 / 0.12.4</span><button class="yz-btn" id="show-guide" aria-haspopup="dialog">使用方法</button><span id="author"></span></div></div>
+  <nav id="tabs" aria-label="分析主题"><button data-tab="overview" class="active">核心趋势</button><button data-tab="needs">买家需求</button><button data-tab="lost">成交与流失</button><button data-tab="service">客服复盘</button><button data-tab="product">商品与售后</button><button data-tab="ai">AI 深度分析</button><button data-tab="data">数据管理</button></nav>
 </header>
 <main>
   <section class="toolbar" aria-label="筛选和导入">
     <label class="search-group"><span>聊天内容</span><input id="search" placeholder="搜索买家问题 / 回复"><button id="search-go">搜索</button></label>
     <div class="filter-group"><label class="period" title="导出数据的覆盖范围"><span>▦</span><span id="period">尚未导入数据</span></label><select id="staff" aria-label="客服筛选"><option value="">全部客服</option></select></div>
-    <div class="toolbar-end"><a class="collect-link" href="https://sycm.taobao.com/qos/service/frame/performance/detail/new" target="_blank" rel="noopener">去生意参谋采集</a><button id="receive-collection" hidden>接收采集数据</button><button id="import-button">导入 ZIP 备份</button><input id="zip-input" type="file" accept=".zip" multiple hidden><button id="local-ai-open" class="primary">导出聊天分析包</button></div>
+    <div class="toolbar-end"><a class="collect-link" href="https://sycm.taobao.com/qos/service/frame/performance/detail/new" target="_blank" rel="noopener">去生意参谋采集</a><button id="receive-collection" hidden>接收采集数据</button><button id="import-button">导入 ZIP 备份</button><input id="zip-input" type="file" accept=".zip" multiple hidden><button id="local-ai-open">导出聊天分析包</button><button class="primary" id="ai-open">AI 深度分析</button></div>
   </section>
   <div id="status" role="status" hidden></div>
-  <section id="empty" class="empty"><div class="empty-symbol">▥</div><h2>从一份绩效明细开始</h2><p>第一次用，先去生意参谋选日期和明细。已有队列 ZIP，直接导入即可。</p><div class="start-options"><a class="collect-link primary" target="_blank" rel="noopener" href="https://sycm.taobao.com/qos/service/frame/performance/detail/new">去生意参谋采集</a><button id="empty-import">导入已有 ZIP</button></div><p class="small">文件在本机解析与保存。可导出分析任务交给本机 AI 工具。</p></section>
+  <section id="empty" class="empty"><img src="icons/icon-128.png" width="68" height="68" alt=""><h2>从一份绩效明细开始</h2><p>第一次用，先去生意参谋选日期和明细。已有队列 ZIP，直接导入即可。</p><div class="start-options"><a class="collect-link primary" target="_blank" rel="noopener" href="https://sycm.taobao.com/qos/service/frame/performance/detail/new">去生意参谋采集</a><button id="empty-import">导入已有 ZIP</button></div><p class="small">采集、排行和聊天查看都在本机完成。使用 DeepSeek 前会请你确认发送内容和费用。</p></section>
+  <section id="ai" class="tab-panel" hidden>
+    <div class="ai-heading"><div><h2>AI 深度分析 <span>运营之旅 · 客服聊天记录分析</span></h2><p>先看本机统计。需要判断客服有没有答到点上、怎么改，再用 AI 复核。</p></div><button id="ai-settings">AI 设置</button></div>
+    <section id="ai-local" hidden>
+      <h3>本机初筛 <small>整批数据 · 无需密钥，不扣费</small></h3>
+      <div class="ai-local-grid">
+        <button data-goto="needs">买家常问 <strong id="ai-top"></strong></button>
+        <button data-goto="service">接待高峰 <strong id="ai-hour"></strong></button>
+        <button data-goto="product">咨询最多的商品 <strong id="ai-item"></strong></button>
+        <button data-goto="lost">关联流失 <strong id="ai-loss"></strong></button>
+      </div>
+      <div class="ai-row" id="ai-shortcuts"><span>本机速查</span><button>各客服接待多少人</button><button>哪个客服回复最多</button><button>咨询高低峰</button><button data-rank="lostProducts">流失商品排行</button><button data-rank="afterSales">售后商品排行</button><button data-rank="refunds">退款商品排行</button></div>
+      <p id="ai-pick"></p><div id="ai-quick-rank" hidden></div>
+    </section>
+    <div id="ai-history"><label>本批数据的分析记录 <select id="ai-jobs"></select></label><button id="ai-restore">查看 / 继续</button></div>
+    <div class="ai-setup"><h3>选择复核范围</h3>
+      <div class="ai-row">
+        <label>分析范围<select id="ai-scope"><option value="smart">只复核疑难聊天（推荐）</option><option value="all">当前数据全部聊天</option><option value="filter">工作台当前筛选</option><option value="selected">筛选内已勾选的聊天</option></select></label>
+        <label>分析重点<select id="ai-focus"><option>综合复盘</option><option>客服质检与培训</option><option>运营与商品优化</option><option>成交与流失话术对照</option><option>新品机会与未满足需求</option><option>售后与风险</option></select></label>
+        <label>模型<select id="ai-model"><option value="deepseek-flash">DeepSeek Flash</option><option value="deepseek-v4-pro">DeepSeek V4 Pro</option></select></label>
+      </div>
+      <label for="ai-question">想问这批聊天什么？<span>选填，试试“哪个客服接待最多”或“哪几句回复可以改”</span></label>
+      <textarea rows="2" maxlength="500" id="ai-question" placeholder="例如，买家反复问了什么？同一个问题，成交和流失的聊天里客服分别怎么答？"></textarea>
+      <label class="ai-synthesis"><input type="checkbox" id="ai-synthesis"> 另外请 AI 写经营总结（多一次付费请求，默认由本机汇总）</label>
+      <div class="ai-row"><button class="primary" id="ai-plan">本机检查 / 预览费用</button><span id="ai-scope-count"></span></div>
+    </div>
+    <div id="ai-notice" role="status" aria-live="polite"></div>
+    <div id="ai-query-rank" hidden></div>
+    <div id="ai-ready" hidden>
+      <div id="ai-coverage"></div><progress id="ai-progress" value="0" max="1"></progress>
+      <p id="ai-bill"></p><a class="ai-price" href="https://api-docs.deepseek.com/zh-cn/quick_start/pricing/" target="_blank" rel="noopener noreferrer">查看官方价格 ↗</a>
+      <details id="ai-issues" hidden><summary></summary><p>这些片段可能已扣费。点击编号可以在本机查看原话，不发送请求。</p><div></div><button id="ai-more-issues">查看更多</button></details>
+      <details id="ai-peek"><summary>按批检查将要发送的内容</summary><div class="ai-row"><button id="ai-before">上一批</button><span id="ai-index"></span><button id="ai-after">下一批</button></div><pre id="ai-json"></pre></details>
+      <label id="ai-consent"><input type="checkbox" id="ai-allow"> 我已核对范围并获授权，同意将脱敏后的聊天、商品及相关字段、问题和复核摘要发给 DeepSeek，按本人 API 账户计费。脱敏可能遗漏个人或经营信息。</label>
+      <div class="ai-row"><button id="ai-run" class="primary">确认并开始分析</button><button id="ai-fresh" hidden>只跑未发送的片段</button><button id="ai-pause" disabled>暂停</button><button id="ai-download" disabled>下载 HTML 报告</button><button id="ai-change-key">填写 API Key</button></div>
+      <p class="ai-hint">每批自动保存。单批核验失败会跳过，连续 3 批都未通过会暂停。关窗后可从分析记录继续，重发前会再次询问。</p>
+    </div>
+    <section id="ai-follow" hidden>
+      <h3>追问已有报告</h3>
+      <p>常见排行先在本机查。付费追问只发送问题、统计和最多 32 条脱敏案例。</p>
+      <div class="ai-row"><input id="ai-ask-text" placeholder="哪几条回复值得拿来培训？" maxlength="400"><button id="ai-ask-preview">预览追问</button></div>
+      <p id="ai-ask-local" role="status"></p><div id="ai-follow-rank" hidden></div><div id="ai-ask-check" hidden><details><summary>查看追问内容与案例</summary><pre id="ai-ask-payload"></pre></details><p id="ai-ask-cost"></p><button class="primary" id="ai-ask-send">同意发送并付费追问</button></div>
+      <div id="ai-answers"></div>
+    </section>
+    <section id="ai-report"></section>
+  </section>
+  <dialog id="ai-config" aria-labelledby="ai-config-title">
+    <div class="dialog-head"><h2 id="ai-config-title">连接 DeepSeek</h2><button data-close="ai-config" aria-label="关闭设置">×</button></div>
+    <p>每人使用自己的 API Key。默认只在此窗口生效。密钥只用于请求 DeepSeek 官方接口，不写入备份和报告。</p>
+    <label for="ai-key">API Key</label><input type="password" id="ai-key" autocomplete="off" spellcheck="false" placeholder="粘贴自己的 DeepSeek API Key">
+    <label><input type="checkbox" id="ai-remember"> 本次浏览器会话记住密钥</label>
+    <div class="ai-row"><button id="ai-key-save" class="primary">应用设置</button><button id="ai-forget">清除密钥</button><a href="https://platform.deepseek.com/api_keys" target="_blank" rel="noopener noreferrer">申请密钥 ↗</a></div>
+    <p id="ai-key-status" role="status"></p>
+    <hr><p>清除后会移除各店的 AI 报告、进度和复用缓存，也会丢失重发提醒，重新分析可能再次付费。采集和历史批次保留。</p><button id="ai-remove">清除本机 AI 记录</button>
+  </dialog>
   <div id="workspace" hidden>
     <section id="overview" class="tab-panel">
       <h2 class="section-heading">核心趋势 <span id="scope-label"></span></h2>
@@ -22,13 +76,40 @@
       <div id="chart" class="chart" aria-label="每日趋势"></div>
       <details class="chart-table"><summary>查看逐日数值</summary><div id="daily-table"></div></details>
       <p class="footnote">按导出日期范围补齐日期；历史视图中“—”为未完整覆盖的日期；0为已覆盖但无记录，不代表平台之外没有活动。聊天键按日期、买家与客服等字段形成，不等于独立买家。</p>
+      <div id="priorities"></div>
       <section class="below-grid"><div><h2>买家关注线索 <span>文本规则初筛 · 排除平台提醒</span></h2><div id="topic-bars"></div></div><div><h2>先看这些 <span>数据与分析入口</span></h2><div id="attention"></div></div></section>
     </section>
-    <section id="needs" class="tab-panel" hidden><h2>买家需求 <span>关键词只提供线索；已排除规则识别的平台通知，点击核对原句</span></h2><div id="needs-topics" class="topic-list"></div></section>
-    <section id="lost" class="tab-panel" hidden><h2>成交与流失 <span>保留平台分类，不据分类推断原因</span></h2><div id="outcome-summary" class="summary-lines"></div><div class="section-actions"><button data-filter="transaction">查看成交关联聊天</button><button data-filter="lost">查看流失关联聊天</button><button data-filter="">查看全部聊天</button></div></section>
-    <section id="service" class="tab-panel" hidden><h2>客服复盘 <span>按真实接待记录分组，不生成未经验证的绩效评分</span></h2><div id="staff-table"></div></section>
-    <section id="product" class="tab-panel" hidden><h2>商品与售后 <span>明细统计与聊天证据分别展示</span></h2><h3>咨询商品</h3><div id="product-table"></div><h3>售后原因 · 平台原字段</h3><div id="refund-table"></div></section>
-        <section id="data" class="tab-panel" hidden><div class="section-actions"><select id="history-select" aria-label="历史批次"><option value="">选择已保存批次</option></select><button id="history-open">打开历史批次</button><button id="history-merge">合并本店历史（去重）</button><input id="history-start" type="date" aria-label="历史开始日期"><input id="history-end" type="date" aria-label="历史结束日期"><button id="history-range">查看此日期范围</button></div><h3>按月对照 · 明细条数与完整覆盖天数</h3><div id="history-months"></div><h2>数据完整性 <span>导出完成与聊天可分析覆盖率是两件事</span></h2><div id="coverage-table"></div><p class="footnote">完整性来自实际文件与导出清单交叉核对；未进行平台在线对账。缺少聊天键、静默下单和空聊天会分别保留。</p><div class="section-actions"><button id="clear-data">清除当前工作区（历史保留）</button><span class="muted">分享插件请使用干净安装包，请勿附带店铺数据和聊天记录。</span></div></section>
+    <section id="needs" class="tab-panel" hidden><h2>买家需求 <span>按当前聊天筛选统计，点击数字核对原句</span></h2><div id="question-rank"></div><h3>按关键词找聊天</h3><p class="insight-note">下方按客服统计关键词提及，点主题可筛选聊天。</p><div id="needs-topics" class="topic-list"></div></section>
+    <section id="lost" class="tab-panel" hidden><h2>成交与流失 <span>按客服筛选和平台分类统计，不受聊天搜索影响</span></h2><div id="outcome-summary" class="summary-lines"></div><div id="loss-rank"></div><div class="section-actions"><button data-filter="transaction">查看成交关联聊天</button><button data-filter="lost">查看流失关联聊天</button><button data-filter="">查看全部聊天</button></div></section>
+    <section id="service" class="tab-panel" hidden><h2>客服复盘 <span>按客服筛选和接待明细统计，不受聊天搜索影响</span></h2><div id="service-summary"></div><div id="staff-table"></div></section>
+    <section id="product" class="tab-panel" hidden><h2>商品与售后 <span>按客服筛选和商品明细统计，不受聊天搜索影响</span></h2><div id="item-rank"></div><h3>咨询商品</h3><div id="product-table"></div><h3>售后原因 · 平台原字段</h3><div id="refund-table"></div></section>
+    <section id="data" class="tab-panel" hidden>
+      <h2>数据管理 <span id="history-current"></span></h2>
+      <div id="history-lock" hidden>
+        <span id="history-reason" role="status"></span>
+        <button id="history-review">查看 AI 进度</button><button id="history-pause">暂停 AI 分析</button>
+      </div>
+      <section class="history-group">
+        <h3>按日期查看 <small id="history-bounds"></small></h3>
+        <p>从当前店铺已导入的所有批次中按日期筛选，重叠记录自动去重。原始数据保留。</p>
+        <div class="section-actions history-tools">
+          <label>开始日期<input id="history-start" type="date" aria-label="历史开始日期" required></label>
+          <label>结束日期<input id="history-end" type="date" aria-label="历史结束日期" required></label>
+          <button id="history-range" class="primary">查看此日期范围</button>
+          <button id="history-merge">查看本店全部日期</button>
+        </div>
+        <div id="history-feedback" role="status" hidden></div>
+      </section>
+      <section class="history-group">
+        <h3>打开原始批次</h3>
+        <p>每次导入或采集保存的数据都可以单独打开。选好批次后点「打开历史批次」，即可恢复当时的完整范围。</p>
+        <div class="section-actions history-tools">
+          <select id="history-select" aria-label="历史批次"><option value="">选择已保存批次</option></select>
+          <button id="history-open">打开历史批次</button>
+        </div>
+      </section>
+      <section id="history-monthly" hidden><h3>按月对照 · 明细条数与完整覆盖天数</h3><div id="history-months"></div></section>
+      <h2>数据完整性 <span>导出完成与聊天可分析覆盖率是两件事</span></h2><div id="coverage-table"></div><p class="footnote">完整性来自实际文件与导出清单交叉核对；未进行平台在线对账。缺少聊天键、静默下单和空聊天会分别保留。</p><div class="section-actions"><button id="clear-data">清除当前工作区（历史保留）</button><span class="muted">分享插件请使用干净安装包，请勿附带店铺数据和聊天记录。</span></div></section>
     <section class="conversation-section">
       <div class="list-head"><div><h2>聊天证据 <span id="chat-count"></span></h2><p id="list-scope" class="muted">跨六类明细去重，可按主题、类别、客服与内容筛选</p></div><button id="reset-filter">清除筛选</button></div>
       <div class="evidence-tools"><label><input id="select-page" type="checkbox"> 全选本页</label><span id="selection-count">已选 0 段</span><button id="clear-selection" class="text-button">清空选择</button><span id="filter-name"></span></div>
@@ -36,24 +117,32 @@
     </section>
   </div>
 </main>
-<dialog id="chat-dialog"><div class="dialog-head"><div><h2 id="chat-title">聊天证据</h2><p id="chat-meta"></p></div><button data-close="chat-dialog" aria-label="关闭聊天">×</button></div><div id="chat-messages"></div></dialog>
+<dialog id="review-dialog" aria-labelledby="review-title">
+  <div class="dialog-head"><h2 id="review-title"></h2><button data-close="review-dialog" aria-label="关闭复查">×</button></div>
+  <p id="review-meta"></p><div id="review-items"></div>
+  <div class="review-pager"><button id="review-prev">上一页</button><span id="review-page"></span><button id="review-next">下一页</button></div>
+</dialog>
+<dialog id="chat-dialog"><div class="dialog-head"><div><h2 id="chat-title">聊天证据</h2><p id="chat-meta"></p></div><button data-close="chat-dialog" aria-label="关闭聊天">×</button></div><div id="chat-turns" hidden><button id="chat-back">前 100 条</button><span id="chat-block"></span><button id="chat-forward">后 100 条</button></div><div id="chat-messages"></div></dialog>
 <dialog id="local-ai-dialog"><div class="dialog-head"><h2>交给本机 AI 工具分析</h2><button data-close="local-ai-dialog" aria-label="关闭本机分析">×</button></div><p class="muted">选中聊天可导出脱敏 JSON，单次最多 3,000 段。要分析整个店铺，建议直接用采集面板第④步下载的队列 ZIP。</p><label class="local-scope-label">分析范围<select id="local-scope"><option value="selected">已选聊天</option><option value="filtered">当前筛选中的全部含消息聊天</option></select></label><p id="local-scope-info"></p><details id="local-preview-details"><summary>按批查看脱敏内容</summary><label>预览批次 <select id="local-preview-batch"></select></label><pre id="local-preview"></pre></details><p class="small">仅导出脱敏文本、关联商品/评价/售后字段与统计。原始图片不下载；长聊天有截取。请复查预览中的经营及个人信息。</p><div class="section-actions"><button id="local-task-download" class="primary">下载任务并复制提示词</button><p id="local-export-status" role="status" hidden></p></div></dialog>
 <div class="yz-ui">
   <dialog class="yz-dialog" id="quick-guide" aria-labelledby="guide-title">
     <div class="yz-content">
       <div class="dialog-head"><h2 id="guide-title">怎么采集和分析聊天</h2><button data-close="quick-guide" aria-label="关闭使用方法" autofocus>×</button></div>
+      <p>采集窗挡住日期时，拖动标题或点「−」收起。工作台会单独打开，点「返回生意参谋」即可关窗回到原页面。</p>
       <ol>
         <li><strong>选日期，读范围</strong><p>进入生意参谋的「服务 → 绩效明细」。选日期，点「接待明细」，等列表刷新后打开「导出绩效聊天」。如果日期和类别已对上，可以直接加入。</p></li>
         <li><strong>选要采的类别</strong><p>点「加入当前类别」。采一类也能用。想看全店，就用同一日期，依次切换接待、成交、流失、质量、商品、售后，每换一页等列表刷新再加入。</p></li>
         <li><strong>点「运行队列」</strong><p>保持网页打开，等需要的类别都显示「已完成」。换月份时按提示新建队列，原进度保留。切回原日期，重新读取就能恢复。</p></li>
-        <li><strong>按用途选一种</strong><p>看统计和聊天原文，选「保存到工作台并打开」。已有完整 ZIP，直接点「导入 ZIP 备份」。</p><p>要出完整报告，把「下载整个队列 ZIP 备份」得到的文件交给装有「客服聊天记录分析」技能的 AI 工具。只分析选中聊天，在工作台点「导出聊天分析包」生成脱敏 JSON。</p></li>
+        <li><strong>按用途选一种</strong><p>看统计和聊天原文，选「保存到工作台并打开」。已有完整 ZIP，直接点「导入 ZIP 备份」。</p><p>「AI 深度分析」先在本机筛选。查看统计无需密钥。需要 AI 复核时，再填自己的 DeepSeek 密钥，核对脱敏内容和费用。关窗后可从「查看 / 继续」恢复。也可以把「下载整个队列 ZIP 备份」得到的文件交给装有「客服聊天记录分析」技能的 AI 工具。只分析选中聊天，在工作台点「导出聊天分析包」生成脱敏 JSON。</p></li>
       </ol>
+      <p class="small">复盘时，在「买家需求」看本店常问，在「客服复盘」看首回之后的等待，在「商品与售后」找值得补充到商品页的问题。点数字核对聊天原话。</p>
       <div class="guide-prompt">用客服聊天记录分析技能分析这个 ZIP，生成复盘报告。</div>
       <p class="small">原始 ZIP 含店铺和买家信息，请勿公开分享。单个 ZIP 和解压后总量均不超过 1 GiB。</p>
     </div>
     <div class="yz-actions"><a class="collect-link" target="_blank" rel="noopener" href="https://sycm.taobao.com/qos/service/frame/performance/detail/new">去生意参谋采集</a><button class="yz-main" data-close="quick-guide">知道了</button></div>
   </dialog>
 </div>
+<script src="vendor/yz-viz.js"></script>
 <script src="vendor/yz-author.js"></script>
 <script type="module" src="app.js"></script>
 </body></html>

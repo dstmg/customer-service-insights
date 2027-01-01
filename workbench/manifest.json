@@ -1,11 +1,12 @@
 {
   "manifest_version": 3,
   "name": "运营之旅 · 客服洞察工作台",
-  "version": "0.9.4",
-  "description": "在生意参谋采集六类绩效与聊天，保存到本机工作台，支持历史去重和脱敏分析任务导出。",
+  "version": "0.12.4",
+  "description": "在生意参谋采集六类绩效与聊天，保存到本机工作台，支持历史去重、可选 DeepSeek 复盘和脱敏任务导出。",
   "permissions": [
     "storage"
   ],
+  "optional_host_permissions": ["https://api.deepseek.com/*"],
   "host_permissions": [
     "https://sycm.taobao.com/*"
   ],
@@ -21,7 +22,7 @@
     "type": "module"
   },
   "content_security_policy": {
-    "extension_pages": "script-src 'self'; object-src 'none'; connect-src 'self'"
+    "extension_pages": "script-src 'self'; object-src 'none'; connect-src 'self' https://api.deepseek.com"
   },
   "icons": {
     "16": "icons/icon-16.png",

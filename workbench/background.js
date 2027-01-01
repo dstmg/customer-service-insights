@@ -1,13 +1,48 @@
 import {inboxGet,inboxPut,inboxChunk,inboxFinish,checkZipSize} from './inbox.js';
-chrome.action.onClicked.addListener(async()=>{
-  const url=chrome.runtime.getURL('index.html');
-  const existing=(await chrome.tabs.query({})).find(tab=>tab.url===url);
-  if(existing){await chrome.tabs.update(existing.id,{active:true});if(existing.windowId!==undefined)await chrome.windows.update(existing.windowId,{focused:true});}
-  else await chrome.tabs.create({url});
-});
-
-async function openWorkbench(){const url=chrome.runtime.getURL('index.html'),tab=(await chrome.tabs.query({})).find(t=>t.url===url);if(tab){await chrome.tabs.update(tab.id,{active:true});await chrome.windows.update(tab.windowId,{focused:true});}else await chrome.tabs.create({url});}
+const detailUrl='https://sycm.taobao.com/qos/service/frame/performance/detail/new';
+const appUrl=chrome.runtime.getURL('index.html');
+const isDetail=t=>t?.url?.split(/[?#]/)[0].replace(/\/$/,'')===detailUrl;
+async function focusTab(tab){
+  const win=await chrome.windows.get(tab.windowId);
+  if(win.state==='minimized')await chrome.windows.update(win.id,{state:'normal'});
+  await chrome.tabs.update(tab.id,{active:true});
+  await chrome.windows.update(tab.windowId,{focused:true});
+}
+let opening=Promise.resolve();
+function launch(source){
+  opening=opening.catch(()=>{}).then(()=>openWorkbench(source));
+  return opening;
+}
+chrome.action.onClicked.addListener(launch);
+async function openWorkbench(source){
+  const tabs=await chrome.tabs.query({});
+  const existing=tabs.find(t=>t.url===appUrl);
+  const origin=isDetail(source)?source:tabs.find(t=>isDetail(t)&&t.active&&t.windowId===source?.windowId);
+  if(origin)await chrome.storage.session.set({sourceTab:origin.id});
+  if(existing && (await chrome.windows.get(existing.windowId)).type==='popup'){
+    await focusTab(existing);
+    return;
+  }
+  const parent=source?.windowId!=null ? await chrome.windows.get(source.windowId).catch(()=>null) : null;
+  const width=Math.min(1160,Math.max(360,(parent?.width||1256)-96));
+  const height=Math.min(860,Math.max(420,(parent?.height||900)-74));
+  const bounds=parent?{left:parent.left+Math.max(0,Math.round((parent.width-width)/2)),top:parent.top+Math.max(0,Math.round((parent.height-height)/2))}:{};
+  const target=existing?{tabId:existing.id}:{url:appUrl};
+  try{await chrome.windows.create({...target,type:'popup',width,height,...bounds,focused:true});}
+  catch{await chrome.windows.create({...target,type:'popup',focused:true});}
+}
 chrome.runtime.onMessage.addListener((message,sender,sendResponse)=>{
+  if(message?.kind==='journey-return' && sender.url===appUrl){
+    (async()=>{
+      const {sourceTab}=await chrome.storage.session.get('sourceTab');
+      const tabs=(await chrome.tabs.query({})).filter(isDetail);
+      const dest=tabs.find(t=>t.id===sourceTab)||tabs.find(t=>t.active)||tabs[0];
+      if(dest)await focusTab(dest);
+      else await chrome.windows.create({url:detailUrl,type:'normal',focused:true});
+      return {ok:true};
+    })().then(sendResponse,e=>sendResponse({error:e.message}));
+    return true;
+  }
   if(message?.kind!=='journey-collector')return;
   (async()=>{
     const url=new URL(sender.url||'https://invalid.local');
@@ -31,7 +66,7 @@ chrome.runtime.onMessage.addListener((message,sender,sendResponse)=>{
     }
     if(message.action==='finish'){
       if(job.status==='receiving'){if(job.received!==job.size)throw Error('采集数据未传输完整');await inboxFinish(job);}else if(job.status!=='ready')throw Error('任务状态无效');
-      await openWorkbench();chrome.runtime.sendMessage({kind:'journey-inbox-ready'}).catch(()=>{});return {ok:true};
+      await launch(sender.tab);chrome.runtime.sendMessage({kind:'journey-inbox-ready'}).catch(()=>{});return {ok:true};
     }
     throw Error('未知采集操作');
   })().then(value=>sendResponse(value),error=>sendResponse({error:error.message}));return true;

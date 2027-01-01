@@ -288,8 +288,8 @@ export function sliceDataset(data, start, end) {
         batch.manifest.unique_chat_count = linked.length;
         batch.manifest.saved_message_count = linked.reduce((sum, chat) => sum + chat.messages.length, 0);
     }
-    result.sourceAliases = result.sourceAliases.filter(alias => result.chats.some(chat => chat.key === alias.chatKey));
     const includedChats = new Set(result.chats.map(chat => chat.key));
+    result.sourceAliases = result.sourceAliases.filter(alias => includedChats.has(alias.chatKey));
     result.messageSources = Object.fromEntries(Object.entries(result.messageSources).filter(([key]) => includedChats.has(JSON.parse(key)[0])));
     result.sliceRange = {start, end};
     return result;

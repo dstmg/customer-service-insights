@@ -2436,13 +2436,15 @@
 
     function panelHtml() {
         return `<div class="sycm-exporter-card" role="region" aria-label="绩效聊天导出">
-  <div class="sycm-exporter-header">
-    <div><span class="sycm-exporter-brand">运营之旅 · 客服洞察　v0.9.4</span><strong>绩效聊天导出</strong></div>
+  <div class="sycm-exporter-header" title="拖动标题移动，双击复位">
+    <div><span class="sycm-exporter-brand">运营之旅 · 客服洞察　v0.12.4</span><strong>绩效聊天导出</strong></div>
     <button data-action="help" aria-expanded="false" aria-controls="journey-how">使用方法</button>
+    <button data-action="fold" aria-label="收起面板" title="收起面板" aria-expanded="true">−</button>
     <button data-action="close" aria-label="关闭面板">×</button>
   </div>
   <div id="journey-how" hidden>
     <strong>第一次用，先试一个类别就行</strong>
+    <p>拖动标题可以挪开窗口，双击标题复位。点「−」收起，采集继续。</p>
     <ol>
       <li>在生意参谋选日期和「接待明细」，等列表刷新，点「读取当前查询」。</li>
       <li>点「加入当前类别」。想采多类，就在网页上换明细标签，每次等列表刷新后再加入。日期保持一致。</li>
@@ -2500,11 +2502,11 @@
         style.id = 'sycm-product-chat-exporter-style';
         style.textContent = `#sycm-product-chat-exporter-launch {
   position:fixed;right:24px;bottom:92px;z-index:999999;padding:11px 17px;color:#fff;
-  background:#465bd4;border:0;border-radius:9px;box-shadow:0 4px 14px #171d291a;
+  background:#425cf0;border:0;border-radius:9px;box-shadow:0 4px 14px #171d291a;
   font:13px Arial,"Microsoft YaHei",sans-serif;cursor:pointer
 }
 #sycm-product-chat-exporter-modal {
-  --ink:#171d29;--sub:#54617a;--blue:#374fcb;--line:#e4e9f3;--pale:#f4f6fc;
+  --ink:#12233f;--sub:#536782;--blue:#344fce;--line:#e4eaf4;--pale:#f4f7fd;
   position:fixed;right:20px;top:18px;bottom:18px;z-index:1000000;
   width:462px;max-width:calc(100vw - 32px);color:var(--ink);text-align:left;
   font:13px/1.6 Arial,"Microsoft YaHei UI","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums;
@@ -2515,13 +2517,13 @@
   & small {font:12px Arial,"Microsoft YaHei",sans-serif;color:var(--sub)}
   & button,& select{font:500 13px/1.45 Arial,"Microsoft YaHei",sans-serif;color:var(--blue);border:1px solid #dce3f6;
     background:var(--pale);border-radius:8px;padding:7px 11px;cursor:pointer;min-height:34px;min-width:0;white-space:normal}
-  & button.primary {background:#465bd4;border-color:#465bd4;color:white}
+  & button.primary {background:#425cf0;border-color:#425cf0;color:white}
   & button:hover:enabled{border-color:var(--blue);filter:brightness(.97)}
   & button:disabled,& select:disabled {color:#828da1;cursor:not-allowed;background:#f6f7fa;border-color:#e9edf5;filter:none}
   & :is(button,summary,select):focus-visible{outline:2px solid #4b63ff;outline-offset:2px}
   & .sycm-exporter-card {background:white;border:1px solid #dfe6f5;border-radius:12px;box-shadow:0 10px 38px #13213f21;height:100%;
     overflow:auto;overscroll-behavior:contain;padding:0 20px 18px;overflow-wrap:anywhere;scroll-padding-top:86px}
-  & .sycm-exporter-header{position:sticky;top:0;z-index:2;background:white;padding:14px 0 10px;display:flex;align-items:center;gap:8px}
+  & .sycm-exporter-header{position:sticky;top:0;z-index:2;background:white;padding:14px 0 12px;display:flex;align-items:center;gap:8px}
   & .sycm-exporter-header>div{flex:1}
   & .sycm-exporter-brand{color:var(--sub);font-size:11px;display:block}
   & .sycm-exporter-header strong{font-size:20px;line-height:1.45;display:block;color:var(--ink)}
@@ -2534,8 +2536,8 @@
   & .sycm-exporter-steps {display:grid;grid-template-columns:repeat(4,1fr);gap:3px;list-style:none;padding-bottom:10px}
   & .sycm-exporter-steps button {background:none;border:0;color:var(--sub);font-size:12px;display:flex;width:100%;align-items:center;justify-content:center;gap:5px;padding:4px 0}
   & .sycm-exporter-steps b {border-radius:50%;color:var(--sub);background:#eef1f8;font:bold 11px/20px Arial;width:20px;height:20px}
-  & .sycm-exporter-steps [aria-current] {background:#eef2ff;color:var(--blue);font-weight:bold}
-  & .sycm-exporter-steps [aria-current] b {background:#465bd4;color:white}
+  & .sycm-exporter-steps [aria-current] {background:#eef3ff;color:var(--blue);font-weight:bold;box-shadow:inset 0 -2px #425cf0}
+  & .sycm-exporter-steps [aria-current] b {background:#425cf0;color:white}
   & .sycm-exporter-section,& .sycm-exporter-advanced {border-top:1px solid var(--line);padding:14px 0}
   & .sycm-exporter-title {display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px}
   & .sycm-exporter-query {background:#f6f8fc;border-radius:7px;padding:9px 11px;color:#334057;font-size:13px}
@@ -2586,7 +2588,23 @@
 @media(max-width:385px){
   #sycm-product-chat-exporter-modal .sycm-exporter-steps,#sycm-product-chat-exporter-modal .sycm-exporter-coverage{grid-template-columns:repeat(2,minmax(0,1fr))}
   #sycm-product-chat-exporter-modal .journey-exports{grid-template-columns:1fr}
-}`;
+}
+#sycm-product-chat-exporter-modal {
+  width:min(462px,calc(100vw - 16px));right:12px;top:12px;bottom:auto;max-width:calc(100vw - 16px);
+  & .sycm-exporter-card{height:auto;max-height:min(900px,calc(100dvh - 24px))}
+  & .sycm-exporter-header{cursor:grab;user-select:none;touch-action:none}
+  & .sycm-exporter-header:active{cursor:grabbing}
+  & .sycm-exporter-header strong:before{content:"⠿";font-size:17px;color:#8492aa;margin-right:6px}
+  & [data-action=fold]{font-size:19px;padding:0;width:30px;min-height:30px}
+  &.folded{width:min(240px,calc(100vw - 16px))}
+  &.folded .sycm-exporter-card{padding:0 12px}
+  &.folded .sycm-exporter-card>:not(.sycm-exporter-header),&.folded .sycm-exporter-brand,&.folded [data-action=help]{display:none}
+  &.folded .sycm-exporter-header{padding:8px 0}
+  &.folded .sycm-exporter-header strong{font-size:0}
+  &.folded .sycm-exporter-header strong:after{content:attr(data-compact);font-size:14px}
+  &.folded .sycm-exporter-header strong:before{font-size:15px}
+}
+@media(max-width:520px){#sycm-product-chat-exporter-modal{left:auto;right:8px;top:8px}}`;
         document.head.appendChild(style);
     }
 
@@ -2828,6 +2846,13 @@
         renderControls();
     }
 
+    function panelProgress(collecting,ready,items) {
+        const head=ui('.sycm-exporter-header strong');
+        const label=collecting ? '采集中 ' + items.filter(i=>i.status==='complete').length + '/' + items.length :
+            ready && !queueRangeMismatch() ? '采集完成' : '绩效聊天导出';
+        head.dataset.compact = collecting && !state.queueRunningPromise ? '正在采集' : label;
+    }
+
     function renderControls() {
         if (!state.modal) return;
         const running = isBusy(), q = state.currentQuery, items = state.queryQueue;
@@ -2843,7 +2868,7 @@
             else tab.removeAttribute('aria-current');
         }
         for (const button of state.modal.querySelectorAll('button[data-action]')) {
-            if (button.dataset.action !== 'help') button.disabled = running;
+            if (!['help','fold'].includes(button.dataset.action)) button.disabled = running;
         }
         for (const button of state.modal.querySelectorAll('.sycm-exporter-queue-item button')) button.disabled = running || mismatch;
         const set = (name,disabled,text,primary=false) => {
@@ -2852,6 +2877,7 @@
             if (text) button.textContent = text;
             button.classList.toggle('primary',primary);
         };
+        panelProgress(collecting,ready,items);
         set('detect',running,'读取当前查询',current===1);
         set('switch-range',running || !mismatch,null,true);
         actionButton('queue-add').hidden = mismatch;
@@ -2929,14 +2955,67 @@
                 finally { renderControls(); }
             };
         };
+        const panel = state.modal;
+        const header = ui('.sycm-exporter-header');
+        const card = ui('.sycm-exporter-card');
+        const key = 'journey-panel-position';
+        let pos, drag, savedScroll = 0;
+        try { pos = JSON.parse(sessionStorage.getItem(key)); } catch {}
+        function place(x, y) {
+            const edge = 8;
+            const left = Math.max(edge,Math.min(x,innerWidth-panel.offsetWidth-edge));
+            const top = Math.max(edge,Math.min(y,innerHeight-(panel.classList.contains('folded') ? 72 : 190)-edge));
+            card.style.maxHeight=Math.min(900,innerHeight-top-edge)+'px';
+            Object.assign(panel.style,{left:left+'px',top:top+'px',right:'auto',bottom:'auto'});
+        }
+        function reposition() {
+            if (Number.isFinite(pos?.x) && Number.isFinite(pos?.y)) place(pos.x,pos.y);
+        }
+        function remember() {
+            try { sessionStorage.setItem(key,JSON.stringify(pos)); } catch {}
+        }
+        reposition();
+        window.addEventListener('resize',reposition);
+        header.onpointerdown = e => {
+            if (!e.isPrimary || e.button!==0 || e.target.closest('button')) return;
+            const rect=panel.getBoundingClientRect();
+            drag={id:e.pointerId,x:e.clientX-rect.left,y:e.clientY-rect.top};
+            header.setPointerCapture(e.pointerId);
+        };
+        header.onpointermove = e => {
+            if (drag?.id!==e.pointerId) return;
+            pos={x:e.clientX-drag.x,y:e.clientY-drag.y};
+            place(pos.x,pos.y);
+        };
+        header.onlostpointercapture = e => {
+            if (drag?.id===e.pointerId) { drag=null; remember(); }
+        };
+        header.ondblclick = e => {
+            if (e.target.closest('button')) return;
+            pos=null; panel.removeAttribute('style'); card.style.maxHeight=''; remember();
+        };
+        function fold(value) {
+            const button=actionButton('fold');
+            if (value) savedScroll=card.scrollTop;
+            panel.classList.toggle('folded',value);
+            button.title=value?'展开面板':'收起面板';
+            button.setAttribute('aria-label',button.title);
+            button.setAttribute('aria-expanded',String(!value));
+            button.textContent=value?'＋':'−';
+            reposition();
+            if (!value) card.scrollTop=savedScroll;
+        }
+        action('fold',()=>fold(!panel.classList.contains('folded')));
         const close = () => {
             if (isBusy() || !state.modal) return;
             clearTimeout(watching);
+            window.removeEventListener('resize',reposition);
             state.modal.remove();
             state.modal = null;
             document.getElementById('sycm-product-chat-exporter-launch')?.focus({preventScroll:true});
         };
         const help = () => {
+            if (panel.classList.contains('folded')) fold(false);
             const guide = ui('#journey-how');
             guide.hidden = !guide.hidden;
             actionButton('help').setAttribute('aria-expanded', String(!guide.hidden));

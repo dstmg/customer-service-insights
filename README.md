@@ -4,18 +4,27 @@
 
 Chrome 采集工作台与跨类目客服聊天分析 Skill。
 
-**[下载 Chrome 插件 0.9.4](https://github.com/dstmg/customer-service-insights/raw/refs/heads/main/downloads/customer-insights-chrome-0.9.4.zip)** · [安装与使用](workbench/安装与使用.md) · [下载分析 Skill V16](https://github.com/dstmg/customer-service-insights/raw/refs/heads/main/downloads/customer-chat-review-v16.zip)
+**[下载 Chrome 插件 0.12.4](https://github.com/dstmg/customer-service-insights/raw/refs/heads/main/downloads/customer-insights-chrome-0.12.4.zip)** · [安装与使用](workbench/安装与使用.md) · [下载分析 Skill V16](https://github.com/dstmg/customer-service-insights/raw/refs/heads/main/downloads/customer-chat-review-v16.zip)
 
-## 第一次采集 · Chrome 插件 0.9.4
+## 0.12.4 能帮你看什么
+
+- **先看本机统计**　买家常问什么、哪些商品常被咨询、什么时候最忙、各客服接待和回复了多少，都能在工作台查看。点开排行可以核对聊天原话。流失、售后和实际退款分开看。
+- **需要逐句复盘时**　打开「AI 深度分析」，选择范围，先点「本机检查 / 预览费用」。使用自己的 DeepSeek API Key，核对将要发送的内容，确认授权后再开始。可在工作台导出离线 HTML 报告。
+- **店长看重点**　按这批聊天中的问题归组，优先看最值得处理的三件事。再从客服质检、流失分析、商品优化、执行清单查看原话、建议回复、详情页可补的内容、负责岗位和验证办法。买家顾虑要结合原话核实，关联流失不代表已查明原因。
+- **分析中断后**　回到同一批数据，在「AI 深度分析」里点「查看 / 继续」。单批异常会保留已核验片段，连续三批没有可用结果时暂停。优先选「只跑未发送的片段」。已经发送的请求即使没收到结果也可能计费，重发前请核对账单。
+
+## 第一次采集
 
 采集面板和工作台右上角都能点「使用方法」。第一次可以先试一个类别。
 
 1. 打开生意参谋的「服务 → 绩效明细」，选日期，点「接待明细」。等列表刷新后打开「导出绩效聊天」，核对日期和类别，必要时点「读取当前查询」。
 2. 点「加入当前类别」。要采六类，保持日期不变，依次切换其他明细，等列表刷新后分别加入。
 3. 点「运行队列」，等已选类别都显示「已完成」。选错了可展开「查看队列与范围」单独移除，重复加入会保留原进度。
-4. 看统计和聊天原文，点「保存到工作台并打开」。要生成复盘报告，点「下载整个队列 ZIP 备份」，按下方说明交给分析技能。
+4. 点「保存到工作台并打开」看统计、聊天和可选的 AI 复盘。使用独立 Skill 时，点「下载整个队列 ZIP 备份」。
 
-**换月份**　核对新日期，按面板提示新建队列。原队列保存在本机。切回原日期，重新读取后点「恢复这段日期的队列」。[下载上一版 0.9.3](downloads/customer-insights-chrome-0.9.3.zip)
+**窗口挡住日期时**　按住采集窗标题拖动，双击复位。工作台可移动和缩放，点「返回生意参谋」回到原页。
+
+**换月份**　核对新日期，按面板提示新建队列。原队列保存在本机。切回原日期，重新读取后点「恢复这段日期的队列」。[下载上一版 0.9.4](downloads/customer-insights-chrome-0.9.4.zip)
 
 ## 聊天分析 Skill V16
 
@@ -31,19 +40,25 @@ Chrome 采集工作台与跨类目客服聊天分析 Skill。
 
 用模拟数据验证了约 1007 MiB 的 ZIP，含 24,300 段会话、243,000 条消息。测试覆盖读取、统计、拆批、恢复和生成进度版。另用 4 段模拟对话逐段复核、生成完整报告。未在 WorkBuddy 跑完大包的全部语义复核。
 
-## 0.9.3 大包更新
+## 大包、安装与升级
 
 - 工作台支持导入更大的备份。单个 ZIP 和解压后总量均以 **1 GiB（1024 MiB）** 为上限。旧版完整 ZIP 可以直接导入，无需重新采集。
 - 大文件自动压缩，导入时显示进度。超过上限仍可下载备份，建议按日期或类别分包后导入。
-- 已用 Chrome 和 24.3 万条模拟消息测试下载、导入、直接保存和历史恢复。压缩包约 719 MiB，解压后约 1007 MiB。大包需要较多内存和磁盘空间。
+- 0.9.3 曾用 Chrome 和 24.3 万条模拟消息测试下载、导入、直接保存和历史恢复。压缩包约 719 MiB，解压后约 1007 MiB。大包需要较多内存和磁盘空间。
 
-**升级请保留原安装目录，不要卸载。** 等采集结束，解压安装包，把新版「客服洞察工作台」内的文件覆盖到原来含 `manifest.json` 的目录。在 `chrome://extensions` 里点「重新加载」，再刷新生意参谋和工作台页面。确认工作台右上角显示 0.9.4。
+**升级请保留原安装目录，不要卸载。** 等采集结束，解压安装包，把新版「客服洞察工作台」内的文件覆盖到原来含 `manifest.json` 的目录。在 `chrome://extensions` 里点「重新加载」，再刷新生意参谋和工作台页面。确认工作台右上角显示 0.12.4。
 
 **首次安装** 请解压插件安装包，打开 Chrome 扩展管理页，开启开发者模式，点「加载已解压的扩展程序」，选择含 `manifest.json` 的文件夹。
 
 只需分析选中会话时，可在工作台导出脱敏任务 JSON。
 
-插件权限为 storage 和 sycm.taobao.com，扩展内部不调用模型接口。分析 Skill 单独安装，所用模型由分析工具配置。聊天备份可能包含买家和店铺信息，请勿公开分享原始 ZIP。
+## 数据与费用
+
+采集使用生意参谋网站权限和本机存储。只看本机统计无需密钥，不产生模型费用。独立 Skill 使用的模型由分析工具配置。
+
+工作台可选申请 `https://api.deepseek.com/*` 权限。确认后会将脱敏聊天、相关商品字段、提问或复核摘要发送给 DeepSeek，按本人 API 账户计费。经营总结默认由本机整理，另请 AI 总结或追问会额外发起请求。费用以实际账单为准。
+
+密钥默认关窗清除，也可选仅在本次浏览器会话内记住。脱敏可能遗漏买家或经营信息，请先检查发送预览，勿公开分享密钥、聊天备份和未核对的报告。
 
 ## 来源与许可证
 
@@ -55,7 +70,8 @@ Chrome 采集工作台与跨类目客服聊天分析 Skill。
 - `python -B tests/review_test.py` 验证跨类去重、续跑、引用、脱敏、长聊天与异常输入。使用 `node tests/review_integration.mjs` 核对插件两种导出格式。
 - `python -B tests/review_stress.py 客服聊天分析Skill/scripts/review.py` 使用约 1 GiB 的临时模拟数据，运行前预留磁盘空间。
 
-- `node --test tests/workbench.test.js tests/history-core.test.js tests/packed-data.test.js` 检查文件解析、去重和历史快照。
+- `npm ci --ignore-scripts` 安装测试依赖，`npm test` 检查文件解析、去重、历史快照、本机统计和 AI 结果核验。`python build-delivery.py` 从工作台源码打包插件。
+- `node tests/browser-deepseek.mjs workbench` 使用模拟接口验证中断恢复和报告导出。`node tests/browser-history-lock.mjs workbench` 检查运行期间的日期切换。`node tests/browser-layout.mjs workbench` 检查页面布局。
 - `node tests/browser-collector-guide.mjs` 在独立 Chrome 环境中检查首次采集、跨日期切换、旧队列备份、多标签页冲突和使用说明。
 - `node tests/browser-large-zip.mjs` 使用独立浏览器配置和模拟数据。需要 Chrome、Playwright、Python 和足够的本机空间，设置环境变量 `ZIP_STRESS=1` 可测试接近 1 GiB 的六类备份。
 

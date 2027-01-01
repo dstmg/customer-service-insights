@@ -10,7 +10,9 @@ export async function expandArchive(packed,id){
   archiveIds.set(data,id);
   return data;
 }
-function remember({id,shop,start,end,at}){metadata.set(id,{id,shop,start,end,at});}
+function remember({id,shop,start,end,at,workspace}){
+  metadata.set(id,{id,shop,start,end,at,derived:!!workspace?.data?.isMergedHistory});
+}
 async function lookup(id,keyOnly){
   const db=await open();
   return new Promise((resolve,reject)=>{
@@ -51,7 +53,7 @@ export async function saveSnapshot(workspace,knownId,packed){
 export async function listSnapshots(shop){
   const result=[];
   for(const meta of await listMetadata()){
-    if(shop!==undefined&&meta.shop!==shop)continue;
+    if(meta.derived||shop!==undefined&&meta.shop!==shop)continue;
     const row=await getSnapshot(meta.id);
     if(row)result.push(row);
   }
