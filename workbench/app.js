@@ -40,6 +40,8 @@ function busy(value){
   state.busy=value;
   for(const id of ['import-button','empty-import','zip-input','clear-data','staff','search','search-go','reset-filter','all-categories','select-page','chat-page-size','clear-selection','local-ai-open','local-scope','receive-collection','history-open','history-merge','history-range','history-select','history-start','history-end'])$(id).disabled=value;
   $('local-task-download').disabled=value||!state.pendingLocal;
+  $('local-ai-open').disabled=value||!state.data;
+  $('local-ai-open').title=state.data?'导出选中或筛选后的聊天':'请先采集或导入 ZIP';
 }
 
 function table(headers,rows){return `<div class="table-wrap"><table><thead><tr>${headers.map(h=>`<th>${esc(h)}</th>`).join('')}</tr></thead><tbody>${rows.length?rows.map(r=>`<tr>${r.map(v=>`<td>${v}</td>`).join('')}</tr>`).join(''):`<tr><td colspan="${headers.length}" class="muted">暂无对应数据</td></tr>`}</tbody></table></div>`;}
@@ -164,6 +166,14 @@ async function prepareLocalTask(){
   try{const chats=($('local-scope').value==='selected'?filterChats().filter(c=>state.selected.has(c.id)):filterChats()).filter(c=>c.messages.length);const result=await importInWorker({localTask:{data:state.data,chats}});result.receipt.analysisFocus=analysisScopeLabel();const focus=state.category?PAGES[state.category]+'类':'全部类别';result.receipt.categoryFocus=focus;result.packet.analysis_focus=focus;for(const b of result.receipt.batches)b.input.analysis_focus=focus;if(generation!==localPreviewGeneration)return;state.pendingLocal=result;$('local-preview-batch').replaceChildren(...result.packet.batches.map(batch=>new Option(batch.batch_id,batch.batch_id)));renderLocalPreview();$('local-scope-info').textContent=`分析范围：${analysisScopeLabel()}。${chats.length} 段聊天 / 全包 ${result.packet.coverage.total_with_messages} 段含消息聊天；分为 ${result.receipt.batches.length} 批，每批最多5段。${result.receipt.truncated} 段有截取，省略 ${result.receipt.omitted} 条规则识别的平台通知。`;$('local-task-download').disabled=false;}catch(error){if(generation!==localPreviewGeneration)return;$('local-scope-info').textContent=error.message;$('local-preview').textContent='请调整分析范围后重试。';}
 }
 $('local-ai-dialog').addEventListener('close',()=>{localPreviewGeneration++;state.pendingLocal=null;});
+$('show-guide').onclick=()=>$('quick-guide').showModal();
+globalThis.YzAuthor?.mount($('author'),{
+  name:'客服洞察',
+  story:[
+    '买家问了好几次，客服到底有没有答到点上？只看接待量和成交数，很难说清楚。',
+    '我把六类绩效明细和聊天放到了一起。看到一款商品咨询多、流失也多，就能回头翻翻买家怎么问、客服怎么答，再决定要改详情页，还是把回复说得更明白。'
+  ]
+});
 function openLocalAI(){if(state.busy)return;if(!state.data)return status('请先导入数据包',true);$('local-scope').value=filterChats().some(chat=>state.selected.has(chat.id))?'selected':'filtered';$('local-ai-dialog').showModal();prepareLocalTask();}
 function localInstructions(){return '请用聊天记录分析 Skill 阅读附件，直接生成经营报告。先给最值得处理的 3–5 项，再给分类发现、回复建议和证据编号。标明已分析与未分析会话数，只引用真实原句。';}
 function downloadJson(name,value){const url=URL.createObjectURL(new Blob([JSON.stringify(value,null,2)],{type:'application/json;charset=utf-8'})),a=document.createElement('a');a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}

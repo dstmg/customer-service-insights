@@ -1011,7 +1011,7 @@
         }
     }
 
-    function isBusy() { return Boolean(state.runningPromise || state.queueRunningPromise || state.exportBusy || state.restoring); }
+    function isBusy() { return Boolean(changing || state.runningPromise || state.queueRunningPromise || state.exportBusy || state.restoring); }
 
     async function exclusiveTask(operation) {
         if (typeof navigator === 'undefined' || !navigator.locks?.request) throw new ExporterError('locks_unavailable', '当前浏览器不支持任务锁，请使用新版 Chrome 或 Edge', { pause: true });
@@ -1126,6 +1126,7 @@
                 promise.then(response => {
                     if (!record) return;
                     record.http_status = response.status;
+                    onListResponse(record);
                     const contentType = response.headers?.get('content-type') || '';
                     if (/json/i.test(contentType)) response.clone().json().then(payload => { record.response_schema = describeDiagnosticSchema(payload); }).catch(() => {});
                 }).catch(() => {});
@@ -1144,6 +1145,7 @@
                 const record = recordObservedRequest(this.__sycmObservedMethod, this.__sycmObservedUrl, body);
                 if (record) this.addEventListener('load', () => {
                     record.http_status = this.status;
+                    onListResponse(record);
                     try {
                         const payload = this.responseType === 'json' ? this.response : JSON.parse(this.responseText);
                         record.response_schema = describeDiagnosticSchema(payload);
@@ -1321,21 +1323,10 @@
         const params = Object.fromEntries(Object.entries(query.params || {}).filter(([key]) => !/token|cookie|authorization|secret/i.test(key)));
         return { pageKey: query.pageKey, source: query.source, path: query.path, params, signature: query.signature,
             startDate: query.startDate, endDate: query.endDate, shopId: query.shopId || '', batchId: query.batchId,
-            status: ['complete', 'incomplete'].includes(query.status) ? query.status : 'queued' };
+            status: query.status === 'complete' ? 'complete' : ['running','incomplete','paused','stopped','failed'].includes(query.status) ? 'incomplete' : 'queued' };
     }
 
-    async function persistQueue() { await dbPut('settings', { id: 'queue', queries: state.queryQueue.map(savedQuery) }); }
 
-    async function restoreQueue() {
-        if (state.restored || state.restoring) return;
-        state.restoring = true;
-        renderControls();
-        try {
-            const saved = await dbGet('settings', 'queue');
-            if (saved?.queries) state.queryQueue = saved.queries.filter(query => PAGE_ADAPTERS[query.pageKey] && query.path === PAGE_ADAPTERS[query.pageKey].path).map(savedQuery);
-            state.restored = true;
-        } finally { state.restoring = false; renderQueue(); renderControls(); }
-    }
 
     function calculateWorkerCount(total, adaptiveConcurrency, maximum) {
         return Math.max(0, Math.min(Number(total) || 0, Number(adaptiveConcurrency) || 1, Number(maximum) || 1));
@@ -2002,19 +1993,7 @@
         return { batch, summary: summarizeCompleteness(batch, consultations, sessions, messages) };
     }
 
-    async function addCurrentQueryToQueue() {
-        if (isBusy()) throw new ExporterError('busy', '运行期间不能修改队列');
-        // Always read the live page before adding, even if the panel was left on an older tab.
-        const liveQuery = readCurrentContext();
-        if (!liveQuery) throw new ExporterError('query_not_found', '请先在绩效明细页面完成查询');
-        assertQueueRange(state.queryQueue, liveQuery);
-        const existing = state.queryQueue.find(item => item.signature === state.currentQuery.signature && (!item.shopId || !state.currentQuery.shopId || item.shopId === state.currentQuery.shopId));
-        if (existing) Object.assign(existing, state.currentQuery, { status: 'queued' });
-        else state.queryQueue.push({ ...state.currentQuery, status: 'queued' });
-        await persistQueue();
-        renderQueue();
-        setStatus(`已加入批量队列，共 ${state.queryQueue.length} 个查询。`);
-    }
+
 
     async function runQueryQueue() {
         if (state.queueRunningPromise) return state.queueRunningPromise;
@@ -2062,7 +2041,7 @@
                     throw new ExporterError('queue_paused', `${state.currentPage?.label || item.pageKey}未完整完成，队列已停止${underlying ? `：${underlying}` : '，请处理后继续'}`);
                 }
             }
-            setStatus(`批量队列完成，共 ${queue.length} 个查询。下一步点击“保存到工作台并打开”。`);
+            setStatus(`采集完成。第④步可保存到工作台，或下载 ZIP。`);
         })().catch(error => {
             state.lastError = `${error.code || 'error'}: ${error.message}`;
             setStatus(error.message, true);
@@ -2454,48 +2433,182 @@
             : `诊断已下载；字段探测状态：${payload.schema_probe?.status || 'unknown'}。`);
     }
 
+
     function panelHtml() {
-        return `
-            <div class="sycm-exporter-card">
-                <div class="sycm-exporter-header"><div><span class="sycm-exporter-brand">运营之旅 · 数据采集</span><strong>绩效聊天导出</strong></div><span>v${APP_VERSION}</span><button data-action="close" aria-label="关闭面板">×</button></div>
-                <p class="sycm-exporter-intro">先在页面选择日期，再按 1 → 4 采集。保存后直接进入本机分析工作台。</p>
-                <ol class="sycm-exporter-steps" aria-label="导出步骤"><li><b>①</b>读取范围</li><li><b>②</b>加入类别</li><li><b>③</b>运行采集</li><li><b>④</b>保存分析</li></ol>
-                <section class="sycm-exporter-section"><h3>① 读取范围</h3><div class="sycm-exporter-query">尚未识别当前绩效明细页面</div><button data-action="detect">读取当前查询</button><p class="journey-step-feedback" data-feedback="detect" role="status" hidden></p></section>
-                <section class="sycm-exporter-section"><div class="sycm-exporter-title"><h3>② 加入类别</h3><button data-action="queue-add" class="primary">加入当前类别</button></div><p class="journey-step-feedback" data-feedback="queue-add" role="status" hidden></p><p class="sycm-exporter-note">切换页面上的明细标签、等待查询完成，再加入。六类使用相同日期；也可只导出需要的类别。</p><p class="journey-step-feedback" data-range-notice hidden></p><div class="sycm-exporter-coverage" aria-label="当前日期范围的六类队列状态"></div><details class="sycm-exporter-queue-details"><summary>查看队列与范围</summary><div class="sycm-exporter-queue-items"></div><button data-action="queue-clear">清空队列（保留历史数据）</button></details></section>
-                <section class="sycm-exporter-section"><div class="sycm-exporter-title"><h3>③ 运行采集</h3><button data-action="queue-run" class="primary">运行队列</button></div><div class="sycm-exporter-queue">尚未加入查询</div><div class="sycm-exporter-summary">尚未开始采集</div><div class="sycm-exporter-status" role="status" aria-live="polite">状态：尚未开始</div><div class="sycm-exporter-actions"><button data-action="start">仅采当前类别</button><button data-action="pause">暂停</button><button data-action="stop">停止</button></div></section>
-                <section class="sycm-exporter-section"><h3>④ 保存并开始分析</h3><button data-action="workbench-save" class="primary sycm-exporter-wide">保存到工作台并打开</button><button data-action="queue-package" class="sycm-exporter-wide">下载整个队列 ZIP 备份</button><p class="sycm-exporter-note">保存会在本机传递明细、会话、消息与清单，不会发送到 AI；也可下载 ZIP 留作备份。“采集完成”不代表每笔交易都有聊天。</p></section>
-                <details class="sycm-exporter-advanced"><summary>更多操作 · 单类下载 / 历史 / 故障处理</summary><div class="sycm-exporter-actions downloads"><button data-action="package">下载当前类别 ZIP</button><button data-action="retry">重试失败</button><button data-action="diagnostic">下载诊断</button></div><label class="sycm-exporter-note"><input type="checkbox" data-role="force-refresh"> 强制重新同步（忽略本机缓存）</label><h3>本机历史任务</h3><div class="sycm-exporter-history"><select data-role="history" aria-label="历史任务"><option value="">请选择已采集任务</option></select><button data-action="history-load">查看</button><button data-action="history-refresh">刷新</button></div><details><summary>单文件下载</summary><div class="sycm-exporter-actions downloads"><button data-action="consultations">商品咨询 CSV</button><button data-action="sessions">聊天会话 CSV</button><button data-action="messages">消息 JSONL</button><button data-action="manifest">完整性 JSON</button></div></details></details>
-                <p class="sycm-exporter-note sycm-exporter-footer">仅在本机保存；刷新后需手动继续。遇登录失效、验证或限流请先处理页面提示。不会自动上传数据。</p>
-            </div>`;
+        return `<div class="sycm-exporter-card" role="region" aria-label="绩效聊天导出">
+  <div class="sycm-exporter-header">
+    <div><span class="sycm-exporter-brand">运营之旅 · 客服洞察　v0.9.4</span><strong>绩效聊天导出</strong></div>
+    <button data-action="help" aria-expanded="false" aria-controls="journey-how">使用方法</button>
+    <button data-action="close" aria-label="关闭面板">×</button>
+  </div>
+  <div id="journey-how" hidden>
+    <strong>第一次用，先试一个类别就行</strong>
+    <ol>
+      <li>在生意参谋选日期和「接待明细」，等列表刷新，点「读取当前查询」。</li>
+      <li>点「加入当前类别」。想采多类，就在网页上换明细标签，每次等列表刷新后再加入。日期保持一致。</li>
+      <li>选好后点「运行队列」，等所选类别都显示「已完成」。采集时保持此页打开。</li>
+      <li>在工作台看数据，或下载整个队列 ZIP 交给「客服聊天记录分析」Skill 生成报告。</li>
+    </ol>
+    <p>换月份时按提示切换队列，原日期的进度会保留。切回原日期再读取，就能找回。</p>
+  </div>
+  <ol class="sycm-exporter-steps" aria-label="导出步骤">
+    <li><button data-step="1"><b>1</b>读取范围</button></li>
+    <li><button data-step="2"><b>2</b>加入类别</button></li>
+    <li><button data-step="3"><b>3</b>运行采集</button></li>
+    <li><button data-step="4"><b>4</b>保存下载</button></li>
+  </ol>
+  <section class="sycm-exporter-section" data-section="1">
+    <div class="sycm-exporter-title"><h3>① 读取范围</h3><button data-action="detect">读取当前查询</button></div>
+    <div class="sycm-exporter-query">先在生意参谋选择日期和明细，等列表刷新后读取。</div>
+    <p class="journey-step-feedback" data-feedback="detect" role="status" hidden></p>
+  </section>
+  <section class="sycm-exporter-section" data-section="2">
+    <div class="sycm-exporter-title"><h3>② 加入类别 <small data-count></small></h3><button data-action="queue-add">加入当前类别</button></div>
+    <div data-range-notice hidden>
+      <strong data-range-title></strong>
+      <p data-range-info></p>
+      <div class="journey-choices"><button class="primary" data-action="switch-range"></button><button data-action="old-zip">下载旧队列 ZIP</button></div>
+      <p data-feedback="switch" role="status" hidden></p>
+    </div>
+    <p class="journey-step-feedback" data-feedback="queue-add" role="status" hidden></p>
+    <p class="sycm-exporter-note" data-add-tip></p>
+    <div class="sycm-exporter-coverage" aria-label="当前日期范围的六类队列状态"></div>
+    <details class="sycm-exporter-queue-details"><summary>查看队列与范围</summary><div class="sycm-exporter-queue-items"></div><button data-action="queue-clear">清空队列（保留历史数据）</button><p data-parked class="sycm-exporter-note" hidden></p></details>
+  </section>
+  <section class="sycm-exporter-section" data-section="3">
+    <div class="sycm-exporter-title"><h3>③ 运行采集</h3><button data-action="queue-run">运行队列</button></div>
+    <div class="sycm-exporter-queue">加入至少一个类别后，就能运行队列。</div>
+    <div class="sycm-exporter-summary"></div>
+    <div class="sycm-exporter-status" role="status" aria-live="polite" hidden></div>
+    <div class="sycm-exporter-actions"><button data-action="start">仅采当前类别</button><button data-action="pause">暂停</button><button data-action="stop">停止</button></div>
+  </section>
+  <section class="sycm-exporter-section" data-section="4">
+    <h3>④ 保存或下载</h3>
+    <p data-export-tip class="sycm-exporter-note"></p>
+    <div class="journey-exports"><button data-action="workbench-save">保存到工作台并打开</button><button data-action="queue-package">下载整个队列 ZIP 备份</button></div>
+    <p data-feedback="export" role="status" class="journey-step-feedback" hidden></p>
+    <p class="sycm-exporter-note">看统计选工作台。要生成 AI 报告，把 ZIP 交给「客服聊天记录分析」Skill。ZIP 含聊天原文，请勿公开分享。</p>
+  </section>
+  <details class="sycm-exporter-advanced"><summary>更多操作 · 单类下载 / 历史 / 故障处理</summary><div class="sycm-exporter-actions downloads"><button data-action="package">下载当前类别 ZIP</button><button data-action="retry">重试失败</button><button data-action="diagnostic">下载诊断</button></div><label class="sycm-exporter-note"><input type="checkbox" data-role="force-refresh"> 强制重新同步（忽略本机缓存）</label><h3>本机历史任务</h3><div class="sycm-exporter-history"><select data-role="history" aria-label="历史任务"><option value="">请选择已采集任务</option></select><button data-action="history-load">查看</button><button data-action="history-refresh">刷新</button></div><details><summary>单文件下载</summary><div class="sycm-exporter-actions downloads"><button data-action="consultations">商品咨询 CSV</button><button data-action="sessions">聊天会话 CSV</button><button data-action="messages">消息 JSONL</button><button data-action="manifest">完整性 JSON</button></div></details></details>
+  <p class="sycm-exporter-note sycm-exporter-footer">仅保存在本机。刷新后可继续采集。遇到登录或验证提示，请先在生意参谋处理。</p>
+</div>`;
     }
 
     function addStyles() {
         if (document.getElementById('sycm-product-chat-exporter-style')) return;
-        const style = document.createElement('style'); style.id = 'sycm-product-chat-exporter-style';
-        style.textContent = `
-            #sycm-product-chat-exporter-launch{position:fixed;right:24px;bottom:92px;z-index:999999;border:1px solid #4b63ff;border-radius:9px;padding:11px 17px;background:#4b63ff;color:white;box-shadow:0 4px 14px #171d291a;cursor:pointer;font:13px Arial,"Microsoft YaHei",sans-serif}
-            #sycm-product-chat-exporter-modal{position:fixed;right:24px;top:24px;bottom:24px;z-index:1000000;width:490px;max-width:calc(100vw - 32px);font:13px/1.65 Arial,"Microsoft YaHei UI","Microsoft YaHei",sans-serif;color:#171d29;text-align:left}
-            #sycm-product-chat-exporter-modal *{box-sizing:border-box}#sycm-product-chat-exporter-modal p{margin:0}#sycm-product-chat-exporter-modal h3{font:600 14px/1.5 Arial,"Microsoft YaHei",sans-serif;margin:0 0 12px}
-            #sycm-product-chat-exporter-modal .sycm-exporter-card{background:#fff;border:1px solid #dfe6f5;border-radius:12px;box-shadow:0 14px 48px #171d2926;height:100%;overflow:auto;padding:24px}
-            #sycm-product-chat-exporter-modal .sycm-exporter-header{display:flex;align-items:center;gap:14px;margin-bottom:12px}.sycm-exporter-header>div{flex:1}.sycm-exporter-header strong{font-size:22px;line-height:1.5;display:block;letter-spacing:-.3px}.sycm-exporter-header span{color:#657087;font-size:11px}.sycm-exporter-brand{display:block;margin-bottom:3px}.sycm-exporter-header button{border:0!important;background:none!important;font-size:24px!important;padding:0 4px!important}
-            #sycm-product-chat-exporter-modal button,#sycm-product-chat-exporter-modal select{font:inherit;color:#465bd4;background:#f2f5fb;border:1px solid #dfe6f5;border-radius:8px;padding:8px 12px;cursor:pointer;min-width:0;line-height:1.4}#sycm-product-chat-exporter-modal button.primary{background:#4b63ff;color:#fff;border-color:#4b63ff}#sycm-product-chat-exporter-modal button:hover{border-color:#a4b1ef}#sycm-product-chat-exporter-modal button:disabled{opacity:.45;cursor:not-allowed}#sycm-product-chat-exporter-modal button:focus-visible,#sycm-product-chat-exporter-modal select:focus-visible,#sycm-product-chat-exporter-modal summary:focus-visible{outline:2px solid #4b63ff;outline-offset:3px}
-            .sycm-exporter-intro{color:#657087;font-size:12px}.sycm-exporter-steps{display:grid;grid-template-columns:repeat(4,1fr);list-style:none;margin:19px 0 0!important;padding:0!important;gap:8px}.sycm-exporter-steps li{color:#657087;font-size:11px;display:flex;align-items:center;gap:6px;white-space:nowrap}.sycm-exporter-steps b{display:inline-grid;place-items:center;color:#4b63ff;width:23px;height:23px;font-size:20px}
-            .sycm-exporter-section{border-top:1px solid #e9edf6;margin-top:21px;padding-top:20px}.sycm-exporter-title{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:10px}.sycm-exporter-title h3{margin-bottom:0!important}.sycm-exporter-query{color:#657087;word-break:break-word;margin-bottom:12px;font-size:12px}.sycm-exporter-note{display:block;color:#657087;font-size:11px;margin-top:10px!important}.sycm-exporter-queue{font-size:12px;color:#465bd4;margin:14px 0 10px}.sycm-exporter-summary{font-size:12px;color:#657087;line-height:1.8;margin-bottom:12px}.sycm-exporter-status{padding:10px 12px;background:#f2f5fb;color:#465bd4;font-size:12px;border-radius:7px}.sycm-exporter-status.error{background:#fff5f2;color:#a6422f}.sycm-exporter-actions{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin-top:12px}.sycm-exporter-actions.downloads{grid-template-columns:repeat(2,minmax(0,1fr))}.journey-step-feedback{margin:8px 0 0;padding:8px 10px;border-left:3px solid #16804b;background:#edf8f0;color:#135b38;font-size:13px;font-weight:600}.journey-step-feedback[data-state="error"]{border-left-color:#bd3838;background:#fff1f1;color:#9e2828}.sycm-exporter-wide{width:100%}.sycm-exporter-wide+.sycm-exporter-wide{margin-top:8px}
-            .sycm-exporter-coverage{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin-top:8px}.sycm-exporter-coverage-item{padding:5px 7px;border:1px solid #e1e5ec;border-radius:6px;background:#f5f6f8;display:flex;align-items:center;flex-wrap:wrap;gap:2px 5px;font-size:12px;font-weight:600}.sycm-exporter-coverage-item small{color:#525d6d;font-size:11px}.sycm-exporter-coverage-item.queued,.sycm-exporter-coverage-item.complete{background:#edf8f0;border-color:#c5e3cc}.sycm-exporter-coverage-item.queued small,.sycm-exporter-coverage-item.complete small{color:#135b38}.sycm-exporter-coverage-item.queued small::before,.sycm-exporter-coverage-item.complete small::before{content:"✓ ";font-weight:700}.sycm-exporter-coverage-item.running{background:#edf1ff;border-color:#cdd7ff}.sycm-exporter-coverage-item.running small{color:#3545ba}.sycm-exporter-coverage-item.incomplete{background:#fff4e7;border-color:#efdbc0}.sycm-exporter-coverage-item.incomplete small{color:#934016}.sycm-exporter-queue-items{font-size:11px;color:#657087;margin:8px 0 12px}.sycm-exporter-queue-item{padding:7px 0;border-bottom:1px solid #e9edf6}.sycm-exporter-advanced{border-top:1px solid #e9edf6;padding-top:17px;margin-top:20px}.sycm-exporter-advanced h3{margin:18px 0 8px!important}#sycm-product-chat-exporter-modal details{margin-top:12px}#sycm-product-chat-exporter-modal summary{color:#657087;font-size:12px;cursor:pointer}.sycm-exporter-history{display:flex;gap:7px}.sycm-exporter-history select{flex:1;width:0}.sycm-exporter-history button{padding:7px 10px!important}.sycm-exporter-footer{padding-top:16px;border-top:1px solid #e9edf6;margin-top:18px!important}
-            @media(max-width:600px){#sycm-product-chat-exporter-modal{right:12px;top:12px;bottom:12px;max-width:calc(100vw - 24px)}#sycm-product-chat-exporter-modal .sycm-exporter-card{padding:20px}.sycm-exporter-steps{grid-template-columns:repeat(2,1fr);gap:9px}.sycm-exporter-coverage{grid-template-columns:repeat(2,minmax(0,1fr))}.sycm-exporter-actions{grid-template-columns:repeat(2,minmax(0,1fr))}.sycm-exporter-header strong{font-size:20px}}
-        `;
+        const style = document.createElement('style');
+        style.id = 'sycm-product-chat-exporter-style';
+        style.textContent = `#sycm-product-chat-exporter-launch {
+  position:fixed;right:24px;bottom:92px;z-index:999999;padding:11px 17px;color:#fff;
+  background:#465bd4;border:0;border-radius:9px;box-shadow:0 4px 14px #171d291a;
+  font:13px Arial,"Microsoft YaHei",sans-serif;cursor:pointer
+}
+#sycm-product-chat-exporter-modal {
+  --ink:#171d29;--sub:#54617a;--blue:#374fcb;--line:#e4e9f3;--pale:#f4f6fc;
+  position:fixed;right:20px;top:18px;bottom:18px;z-index:1000000;
+  width:462px;max-width:calc(100vw - 32px);color:var(--ink);text-align:left;
+  font:13px/1.6 Arial,"Microsoft YaHei UI","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums;
+  & * {box-sizing:border-box;letter-spacing:normal}
+  & [hidden]{display:none!important}
+  & p,& h3,& ol{margin:0;padding:0}
+  & h3 {font:600 14px/1.6 Arial,"Microsoft YaHei",sans-serif;color:var(--ink)}
+  & small {font:12px Arial,"Microsoft YaHei",sans-serif;color:var(--sub)}
+  & button,& select{font:500 13px/1.45 Arial,"Microsoft YaHei",sans-serif;color:var(--blue);border:1px solid #dce3f6;
+    background:var(--pale);border-radius:8px;padding:7px 11px;cursor:pointer;min-height:34px;min-width:0;white-space:normal}
+  & button.primary {background:#465bd4;border-color:#465bd4;color:white}
+  & button:hover:enabled{border-color:var(--blue);filter:brightness(.97)}
+  & button:disabled,& select:disabled {color:#828da1;cursor:not-allowed;background:#f6f7fa;border-color:#e9edf5;filter:none}
+  & :is(button,summary,select):focus-visible{outline:2px solid #4b63ff;outline-offset:2px}
+  & .sycm-exporter-card {background:white;border:1px solid #dfe6f5;border-radius:12px;box-shadow:0 10px 38px #13213f21;height:100%;
+    overflow:auto;overscroll-behavior:contain;padding:0 20px 18px;overflow-wrap:anywhere;scroll-padding-top:86px}
+  & .sycm-exporter-header{position:sticky;top:0;z-index:2;background:white;padding:14px 0 10px;display:flex;align-items:center;gap:8px}
+  & .sycm-exporter-header>div{flex:1}
+  & .sycm-exporter-brand{color:var(--sub);font-size:11px;display:block}
+  & .sycm-exporter-header strong{font-size:20px;line-height:1.45;display:block;color:var(--ink)}
+  & [data-action=help]{font-size:12px;padding:5px 10px;min-height:30px}
+  & [data-action=close]{border:0;background:transparent;color:#667590;padding:0 5px;font-size:23px}
+  & #journey-how {padding:12px 14px;background:var(--pale);border-radius:8px;margin-bottom:12px}
+  & #journey-how ol {list-style:decimal;padding-left:20px}
+  & #journey-how li {display:list-item;margin:6px 0}
+  & #journey-how p {font-size:12px;color:var(--sub)}
+  & .sycm-exporter-steps {display:grid;grid-template-columns:repeat(4,1fr);gap:3px;list-style:none;padding-bottom:10px}
+  & .sycm-exporter-steps button {background:none;border:0;color:var(--sub);font-size:12px;display:flex;width:100%;align-items:center;justify-content:center;gap:5px;padding:4px 0}
+  & .sycm-exporter-steps b {border-radius:50%;color:var(--sub);background:#eef1f8;font:bold 11px/20px Arial;width:20px;height:20px}
+  & .sycm-exporter-steps [aria-current] {background:#eef2ff;color:var(--blue);font-weight:bold}
+  & .sycm-exporter-steps [aria-current] b {background:#465bd4;color:white}
+  & .sycm-exporter-section,& .sycm-exporter-advanced {border-top:1px solid var(--line);padding:14px 0}
+  & .sycm-exporter-title {display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px}
+  & .sycm-exporter-query {background:#f6f8fc;border-radius:7px;padding:9px 11px;color:#334057;font-size:13px}
+  & .sycm-exporter-note,& .sycm-exporter-summary,& .sycm-exporter-queue-items{color:var(--sub);font-size:12px}
+  & .journey-step-feedback {margin-top:8px;padding:7px 10px;background:#eaf8f3;color:#076148;border-radius:6px}
+  & [data-state=error],& .sycm-exporter-status.error{background:#fff2ed;color:#a03318}
+  & [data-range-notice] {background:#fff8ee;color:#714212;border:1px solid #f2d6a8;border-radius:9px;padding:12px;font-size:12px}
+  & [data-range-title]{font-size:14px;display:block;color:#85460a;margin-bottom:4px}
+  & .journey-choices {display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
+  & [data-action=old-zip]{background:white}
+  & [data-feedback=switch]{margin-top:8px}
+  & .sycm-exporter-coverage {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin-top:9px}
+  & .sycm-exporter-coverage-item{border:1px solid #e6ebf4;border-radius:6px;padding:6px 4px;display:flex;align-items:center;justify-content:center;gap:7px;background:#f7f8fc;font-weight:600}
+  & .sycm-exporter-coverage-item small {font-size:11px}
+  & .sycm-exporter-coverage-item.queued,& .sycm-exporter-coverage-item.running {color:#344cc2;border-color:#dbe1ff;background:#eff3ff}
+  & .sycm-exporter-coverage-item.complete{color:#08654e;border-color:#c3e6da;background:#eefaf5}
+  & .sycm-exporter-coverage-item.incomplete{color:#884309;background:#fff6e9;border-color:#f3daba}
+  & .sycm-exporter-coverage-item:not(.missing) small{color:inherit;font-weight:600}
+  & .sycm-exporter-coverage-item.complete small:before{content:"✓ "}
+  & details{margin-top:9px}
+  & summary{color:var(--sub);font-size:12px;cursor:pointer}
+  & summary:hover{color:var(--blue)}
+  & .sycm-exporter-queue-item{padding:6px 0;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;gap:6px}
+  & .sycm-exporter-queue-item button{padding:2px 5px;min-height:26px;flex:none;font-size:12px;background:white}
+  & [data-action=queue-clear]{margin:9px 0;color:#813e2d;font-size:12px}
+  & .sycm-exporter-queue{color:#3f5177;font-size:13px}
+  & .sycm-exporter-summary:not(:empty){margin:6px 0}
+  & .sycm-exporter-status {padding:8px 10px;background:#f0f4ff;color:var(--blue);font-size:12px;border-radius:7px;margin-top:8px}
+  & .sycm-exporter-actions,& .journey-exports {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px;margin-top:9px}
+  & .sycm-exporter-actions button,& .journey-exports button{padding:7px 4px}
+  & .sycm-exporter-actions.downloads,& .journey-exports{grid-template-columns:repeat(2,minmax(0,1fr))}
+  & .journey-exports{margin:9px 0}
+  & [data-export-tip],& [data-feedback=export]{margin:6px 0}
+  & .sycm-exporter-advanced label{display:block;margin-top:10px}
+  & .sycm-exporter-advanced h3{margin:12px 0 6px}
+  & .sycm-exporter-history{display:flex;gap:6px}
+  & .sycm-exporter-history select{flex:1;width:0}
+  & .sycm-exporter-footer{border-top:1px solid var(--line);padding-top:10px}
+}
+@media(max-width:520px){
+  #sycm-product-chat-exporter-modal{inset:8px;max-width:calc(100vw - 16px);width:auto;
+    & .sycm-exporter-card{padding:0 13px 12px}
+    & .sycm-exporter-header strong{font-size:18px}
+    & .sycm-exporter-steps button{gap:3px;font-size:11px}
+    & .sycm-exporter-coverage-item{gap:4px;font-size:12px}
+  }
+}
+@media(max-width:385px){
+  #sycm-product-chat-exporter-modal .sycm-exporter-steps,#sycm-product-chat-exporter-modal .sycm-exporter-coverage{grid-template-columns:repeat(2,minmax(0,1fr))}
+  #sycm-product-chat-exporter-modal .journey-exports{grid-template-columns:1fr}
+}`;
         document.head.appendChild(style);
     }
 
+    function stepFeedback(action, message, error = false) {
+        const banner = ui('[data-feedback="' + action + '"]');
+        if (!banner) return;
+        banner.textContent = message;
+        banner.dataset.state = error ? 'error' : 'success';
+        banner.hidden = !message;
+    }
+
     function setStatus(message, error) {
-        const element = state.modal?.querySelector('.sycm-exporter-status');
+        if (exportFeedback) return stepFeedback(exportFeedback,message,error);
+        const element = ui('.sycm-exporter-status');
         if (!element) return;
-        element.textContent = `状态：${message}`;
+        element.hidden = !message;
+        element.textContent = message;
         element.classList.toggle('error', Boolean(error));
     }
 
     function assertQueueRange(queue, query) {
-        if (queue.some(item => item.startDate !== query.startDate || item.endDate !== query.endDate)) throw new ExporterError('queue_range_mismatch', '队列已有不同日期范围。请恢复同一日期，或先下载并清空旧队列，再开始新范围。');
+        if (queue.some(item => item.startDate !== query.startDate || item.endDate !== query.endDate)) throw new ExporterError('queue_range_mismatch', '日期不一致，请重新读取并选择要采集的日期。');
         if (queue.some(item => item.shopId && query.shopId && item.shopId !== query.shopId)) throw new ExporterError('queue_shop_mismatch', '队列已有其他店铺任务，请先下载并清空旧队列。');
     }
 
@@ -2511,68 +2624,408 @@
         });
     }
 
+    // Panel-only state. Persist date groups in the same transaction as the active queue.
+    const rangeKey = q => q ? q.startDate + '/' + q.endDate : '';
+    const rangeText = q => !q ? '' : q.startDate === q.endDate ? q.startDate : q.startDate + ' 至 ' + q.endDate;
+    const pageName = q => PERFORMANCE_PAGES.find(p => p.key === q?.pageKey)?.label || '当前类别';
+    const ui = selector => state.modal?.querySelector(selector);
+    const actionButton = key => ui('[data-action="' + key + '"]');
+    const groups = new Map();
+    let revision = 0, watching = 0, inHistory = false, singleResult = false;
+    let exportFeedback = '', changing = false;
+    const sameQuery = (a, b) => Boolean(a && b && a.signature && a.signature === b.signature &&
+        (!a.shopId || !b.shopId || a.shopId === b.shopId));
+
+    async function persistQueue(queue = state.queryQueue, parked = groups) {
+        const record = { id: 'queue', queries: queue.map(savedQuery), version: revision + 1,
+            ranges: Array.from(parked.values(), items => items.map(savedQuery)) };
+        const db = await openDb();
+        await new Promise((resolve, reject) => {
+            const tx = db.transaction('settings', 'readwrite');
+            const store = tx.objectStore('settings');
+            let reason;
+            const request = store.get('queue');
+            request.onsuccess = () => {
+                if ((request.result?.version || 0) !== revision) {
+                    reason = '其他标签页已更新队列。请刷新本页再操作，避免覆盖其他队列。';
+                    tx.abort();
+                    return;
+                }
+                store.put(record);
+            };
+            tx.oncomplete = resolve;
+            tx.onabort = () => reject(Error(reason || '队列保存失败，请检查本机空间后重试。'));
+        });
+        revision = record.version;
+    }
+
+    async function restoreQueue() {
+        if (state.restoring) return;
+        state.restoring = true;
+        renderControls();
+        try {
+            const saved = await dbGet('settings', 'queue');
+            const valid = items => (items || []).filter(q => PAGE_ADAPTERS[q.pageKey]?.path === q.path && q.path).map(savedQuery);
+            revision = saved?.version || 0;
+            groups.clear();
+            for (const entries of saved?.ranges || []) {
+                const items = valid(entries);
+                if (items.length) groups.set(rangeKey(items[0]), items);
+            }
+            state.queryQueue = valid(saved?.queries);
+            state.restored = true;
+        } finally { state.restoring = false; renderQueue(); renderControls(); }
+    }
+
+    async function commitQueue(queue, parked = new Map(groups)) {
+        if (isBusy()) throw Error('请等当前操作结束。');
+        changing = true;
+        renderControls();
+        try {
+            await persistQueue(queue, parked);
+            state.queryQueue = queue;
+            groups.clear();
+            parked.forEach((items, key) => groups.set(key, items));
+            singleResult = false;
+            const task = queue.find(i=>sameQuery(i,state.currentQuery) && i.shopId);
+            state.currentBatchId = task?.batchId || '';
+            clearHints();
+        } finally {
+            changing = false;
+            renderQueue();
+            renderControls();
+        }
+    }
+
+    function clearHints() {
+        for (const name of ['detect', 'queue-add', 'export', 'switch']) stepFeedback(name, '');
+        setStatus('');
+    }
+
+    async function addCurrentQueryToQueue(switching = false) {
+        const previous = state.currentQuery;
+        const live = readCurrentContext();
+        if (!live) return;
+        if (previous && !sameQuery(live, previous) && !queueRangeMismatch()) {
+            stepFeedback('detect', '网页上的查询已改变，请核对上方日期和类别后再操作。');
+            return;
+        }
+        const mismatch = queueRangeMismatch();
+        if (mismatch && !switching) return;
+        if (switching && (!mismatch || !sameQuery(live,previous))) return;
+        const parked = new Map(groups);
+        let queue = [...state.queryQueue];
+        if (switching) {
+            if (queue.length) parked.set(rangeKey(queue[0]), queue);
+            const saved = parked.get(rangeKey(live));
+            parked.delete(rangeKey(live));
+            if (saved) {
+                await commitQueue(saved, parked);
+                stepFeedback('queue-add', '已恢复该日期的队列。请核对类别后继续。');
+                return;
+            }
+            queue = [];
+        }
+        assertQueueRange(queue, live);
+        if (queue.some(q => sameQuery(q, live))) {
+            stepFeedback('queue-add', pageName(live) + '已在队列中，原进度已保留。');
+            return;
+        }
+        // Workbench accepts exactly one task for each category within a ZIP.
+        if (queue.some(q => q.pageKey === live.pageKey)) {
+            if (!window.confirm(pageName(live) + '已加入，但筛选条件不同。用当前筛选替换吗？已采集的历史数据会保留。')) return;
+            queue = queue.filter(q => q.pageKey !== live.pageKey);
+        }
+        queue.push({ ...live, status: 'queued' });
+        await commitQueue(queue, parked);
+        stepFeedback('queue-add', '✓ 已加入' + pageName(live) + (queue.length === 6 ? '，六类已选齐。' : '。'));
+    }
+
     function queueRangeMismatch() {
         const current = state.currentQuery;
-        return Boolean(current && state.queryQueue.some(item =>
-            item.startDate !== current.startDate || item.endDate !== current.endDate));
+        if (!current || inHistory) return false;
+        return state.queryQueue.some(q => rangeKey(q) !== rangeKey(current)) ||
+            (!state.queryQueue.length && groups.has(rangeKey(current)));
     }
 
     function renderQueue() {
         if (!state.modal) return;
-        const completed = state.queryQueue.filter(item => item.status === 'complete').length;
+        const q = state.currentQuery, items = state.queryQueue, old = items[0];
+        const done = items.filter(item => item.status === 'complete').length;
         const mismatch = queueRangeMismatch();
-        const coverage = queueCoverage(mismatch ? [] : state.queryQueue);
-        const previous = state.queryQueue[0];
-        const notice = state.modal.querySelector('[data-range-notice]');
+        const coverage = queueCoverage(mismatch ? [] : items);
+        const count = coverage.filter(item => item.count).length;
+        const running = items.find(item => item.status === 'running');
+        const ready = items.length && done === items.length;
+        const notice = ui('[data-range-notice]');
         notice.hidden = !mismatch;
-        notice.textContent = mismatch
-            ? '当前日期与旧队列不同。旧队列 ' + previous.startDate + ' 至 ' + previous.endDate + ' 仍可保存。采集当前月份前，展开下方“查看队列与范围”，清空队列后重新添加。'
-            : '';
-        notice.dataset.state = 'error';
-        const running = state.queryQueue.find(item => item.status === 'running');
-        const runningLabel = running ? ` ｜ 当前 ${PERFORMANCE_PAGES.find(page => page.key === running.pageKey)?.label || running.pageKey}` : '';
-        state.modal.querySelector('.sycm-exporter-queue').textContent = `已加入 ${coverage.filter(item => item.count).length}/6 类 · ${state.queryQueue.length} 个查询 ｜ 已完成 ${completed}${runningLabel}`;
-        if (mismatch) state.modal.querySelector('.sycm-exporter-queue').textContent =
-            '当前范围未加入队列。旧队列已完成 ' + completed + '/' + state.queryQueue.length + ' 个查询';
-        const grid = state.modal.querySelector('.sycm-exporter-coverage'); grid.replaceChildren();
-        for (const item of coverage) {
-            const cell = document.createElement('div'); cell.className = `sycm-exporter-coverage-item ${item.status}`;
-            const label = document.createElement('span'); label.textContent = item.label;
-            const status = document.createElement('small'); status.textContent = item.text + (item.count > 1 ? ` ×${item.count}` : '');
-            cell.append(label, status); grid.appendChild(cell);
+        if (mismatch) {
+            const saved = groups.get(rangeKey(q));
+            ui('[data-range-title]').textContent = saved ? '这段日期有保存的队列' : '你换了日期，要采集新范围吗？';
+            ui('[data-range-info]').textContent = (old ? '原队列 ' + rangeText(old) + '，已完成 ' + done + '/' + items.length + ' 项。切换后原进度会保留。' : '') +
+                (saved ? ' 这段日期已有 ' + saved.length + ' 个查询。' : ' 切回原日期再读取即可找回。');
+            actionButton('switch-range').textContent = saved ? '恢复这段日期的队列' : '新建队列并加入' + pageName(q).replace(/明细$/, '');
+            actionButton('old-zip').hidden = !items.some(i => i.status !== 'queued');
+            stepFeedback('queue-add','');
+            stepFeedback('detect','');
         }
-        const list = state.modal.querySelector('.sycm-exporter-queue-items'); list.replaceChildren();
-        if (!state.queryQueue.length) list.textContent = '队列为空。先加入当前类别，再切换页面标签添加其他类别。';
-        for (const item of state.queryQueue) {
-            const row = document.createElement('div'); row.className = 'sycm-exporter-queue-item';
-            row.textContent = `${PERFORMANCE_PAGES.find(page => page.key === item.pageKey)?.label || item.pageKey} · ${item.startDate} ~ ${item.endDate}${item.params?.accountId ? ' · 有客服筛选' : ''}${item.params?.itemId ? ' · 有商品筛选' : ''}${item.shopId ? ` · 店铺${item.shopId}` : ' · 店铺待核对'}`;
+        ui('[data-count]').textContent = mismatch ? '' : '已选 ' + count + '/6';
+        const tip = ui('[data-add-tip]');
+        tip.hidden = mismatch;
+        tip.textContent = inHistory ? '当前查看的是历史任务。要继续采集，请点「读取当前查询」。' :
+            ready && items.some(i=>sameQuery(q,i)) ? '已选类别都采完了。可以继续加其他类别，或直接去第④步保存。' : count === 6 ? '已选齐六类，可以运行队列。' : count
+            ? '继续添加，切换网页上的明细，等列表刷新后再加入。选好了就点「运行队列」。'
+            : '可以只采一类。想采多类，就在网页上换明细，等列表刷新后再加入。';
+        const grid = ui('.sycm-exporter-coverage');
+        grid.hidden = mismatch;
+        grid.replaceChildren();
+        for (const item of coverage) {
+            const cell = document.createElement('div');
+            cell.className = 'sycm-exporter-coverage-item ' + item.status;
+            const label = document.createElement('span');
+            label.textContent = item.label;
+            const status = document.createElement('small');
+            status.textContent = item.text + (item.count > 1 ? ' ×' + item.count : '');
+            cell.append(label, status);
+            grid.appendChild(cell);
+        }
+        const info = ui('.sycm-exporter-queue');
+        info.textContent = mismatch ? '切换队列后可采集新日期。' : items.length ?
+            rangeText(old) + ' · 完成 ' + done + '/' + items.length + ' 项' + (running ? ' · 正在采集' + pageName(running) : '') :
+            '加入至少一个类别后，就能运行队列。';
+        const list = ui('.sycm-exporter-queue-items');
+        list.replaceChildren();
+        ui('.sycm-exporter-queue-details').hidden = !items.length && !groups.size;
+        ui('.sycm-exporter-queue-details summary').textContent = mismatch ? '查看原队列与已存日期' : '查看队列与范围';
+        for (const item of items) {
+            const row = document.createElement('div');
+            row.className = 'sycm-exporter-queue-item';
+            const label = document.createElement('span');
+            label.textContent = pageName(item) + ' · ' + rangeText(item) +
+                (item.params?.accountId ? ' · 有客服筛选' : '') + (item.params?.itemId ? ' · 有商品筛选' : '') +
+                (item.shopId ? ' · 店铺 ' + item.shopId : '') + ' · ' + queueCoverage([item]).find(i => i.key === item.pageKey).text;
+            const remove = document.createElement('button');
+            remove.textContent = '移除';
+            remove.setAttribute('aria-label', '移除' + pageName(item));
+            remove.disabled = isBusy() || mismatch;
+            remove.onclick = async () => {
+                if (isBusy() || !state.queryQueue.includes(item)) return;
+                try {
+                    await commitQueue(state.queryQueue.filter(x => x !== item));
+                    stepFeedback('queue-add', '已移除' + pageName(item) + '，历史数据保留。');
+                } catch (e) { stepFeedback('queue-add', e.message, true); }
+            };
+            row.append(label,remove);
             list.appendChild(row);
         }
+        const saved = ui('[data-parked]');
+        saved.hidden = !groups.size;
+        saved.textContent = '已保留的队列（回到对应日期后读取即可恢复）' + Array.from(groups.values(),g => rangeText(g[0])).join('、');
+        ui('[data-export-tip]').textContent = singleResult ? '以下操作仅针对已打开的' + pageName(q) + '。' :
+            mismatch ? '以下两个按钮仅导出原队列 ' + rangeText(old) : ready ? '已完成 ' + done + ' 项，按用途选择一种方式即可。' :
+            items.length ? '队列尚未完成。提前导出只会包含已经采集的数据。' : '完成采集后再保存或下载。';
+        ui('[data-export-tip]').hidden = !singleResult && mismatch && !old;
+        renderControls();
     }
 
     function renderControls() {
         if (!state.modal) return;
-        const running = isBusy();
-        const exportSupported = SUPPORTED_PAGE_KEYS.has(state.currentPage?.key) && Boolean(state.currentQuery);
-        state.modal.querySelector('[data-action="start"]').disabled = !exportSupported || (running && !state.pauseRequested);
-        state.modal.querySelector('[data-action="pause"]').disabled = !state.runningPromise || state.pauseRequested;
-        state.modal.querySelector('[data-action="stop"]').disabled = !state.runningPromise && !state.queueRunningPromise;
-        state.modal.querySelector('[data-action="start"]').textContent = state.runningPromise && state.pauseRequested ? '继续采集' : '仅采当前类别';
-        state.modal.querySelector('[data-action="queue-run"]').textContent = state.queryQueue.some(item => ['incomplete', 'paused', 'stopped'].includes(item.status)) ? '继续运行队列' : '运行队列';
-        state.modal.querySelector('[data-action="retry"]').disabled = !exportSupported || running;
-        state.modal.querySelector('[data-action="queue-add"]').disabled = !exportSupported || running;
+        const running = isBusy(), q = state.currentQuery, items = state.queryQueue;
         const mismatch = queueRangeMismatch();
-        state.modal.querySelector('[data-action="queue-run"]').disabled = !state.queryQueue.length || running || mismatch;
-        state.modal.querySelector('[data-action="workbench-save"]').textContent = mismatch ? '保存旧队列到工作台' : '保存到工作台并打开';
-        state.modal.querySelector('[data-action="queue-package"]').textContent = mismatch ? '下载旧队列 ZIP 备份' : '下载整个队列 ZIP 备份';
-        state.modal.querySelector('[data-action="queue-clear"]').disabled = !state.queryQueue.length || running;
-        for (const action of ['detect', 'close', 'history-load', 'history-refresh', 'consultations', 'sessions', 'messages', 'manifest', 'package', 'queue-package', 'workbench-save']) state.modal.querySelector(`[data-action="${action}"]`).disabled = running;
-        state.modal.querySelector('[data-role="history"]').disabled = running;
-        state.modal.querySelector('[data-action="history-load"]').disabled = running || !state.modal.querySelector('[data-role="history"]').value;
-        state.modal.querySelector('[data-action="package"]').disabled = running || !state.currentBatchId;
-        state.modal.querySelector('[data-action="queue-package"]').disabled = running || !state.queryQueue.length;
-        state.modal.querySelector('[data-action="workbench-save"]').disabled = running || !state.queryQueue.length;
-        state.modal.querySelector('[data-role="force-refresh"]').disabled = running;
+        const included = items.some(item => sameQuery(item,q));
+        const ready = items.length && items.every(i => i.status === 'complete');
+        const collecting = state.runningPromise || state.queueRunningPromise;
+        const hasResult = singleResult || items.some(i => i.status !== 'queued');
+        const current = collecting ? 3 : singleResult ? 4 : !q && !ready ? 1 :
+            mismatch || (q && !included && !items.some(i => i.pageKey === q.pageKey)) ? 2 : ready ? 4 : 3;
+        for (const tab of state.modal.querySelectorAll('[data-step]')) {
+            if (Number(tab.dataset.step) === current) tab.setAttribute('aria-current','step');
+            else tab.removeAttribute('aria-current');
+        }
+        for (const button of state.modal.querySelectorAll('button[data-action]')) {
+            if (button.dataset.action !== 'help') button.disabled = running;
+        }
+        for (const button of state.modal.querySelectorAll('.sycm-exporter-queue-item button')) button.disabled = running || mismatch;
+        const set = (name,disabled,text,primary=false) => {
+            const button = actionButton(name);
+            button.disabled = Boolean(disabled);
+            if (text) button.textContent = text;
+            button.classList.toggle('primary',primary);
+        };
+        set('detect',running,'读取当前查询',current===1);
+        set('switch-range',running || !mismatch,null,true);
+        actionButton('queue-add').hidden = mismatch;
+        set('queue-add',running || !q || mismatch || inHistory, included ? '已加入当前类别' : '加入当前类别',current===2 && !mismatch);
+        const force = ui('[data-role="force-refresh"]');
+        const resume = items.some(i => ['incomplete','paused','stopped','failed'].includes(i.status));
+        const duplicate = new Set(items.map(i=>i.pageKey)).size < items.length;
+        set('queue-run',!q || !items.length || running || mismatch || inHistory || duplicate || (ready && !force.checked),
+            mismatch ? '运行队列' : ready && !force.checked ? '已完成' : resume ? '继续运行队列' : '运行队列',current===3);
+        if (duplicate && !mismatch) ui('.sycm-exporter-queue').textContent = '同一类别有多个筛选，请展开队列，每类只保留一项。';
+        set('start',!q || mismatch || (running && !state.pauseRequested),state.pauseRequested && collecting ? '继续采集' : '仅采当前类别');
+        set('pause',!state.runningPromise || state.pauseRequested);
+        set('stop',!collecting || state.stopRequested);
+        set('retry',running || !q || mismatch || !state.currentBatchId);
+        actionButton('queue-clear').hidden = mismatch || !items.length;
+        set('queue-clear',running || !items.length || mismatch);
+        const cannotSave = running || !state.queryQueue.length && !singleResult || !hasResult;
+        set('workbench-save',cannotSave || (!singleResult && duplicate),
+            singleResult ? '保存当前类别到工作台' : mismatch ? '保存旧队列到工作台' : '保存到工作台并打开',current===4);
+        set('queue-package',cannotSave,singleResult ? '下载当前类别 ZIP' : mismatch ? '下载旧队列 ZIP 备份' : '下载整个队列 ZIP 备份');
+        ui('[data-role="history"]').disabled = running;
+        set('history-load',running || !ui('[data-role="history"]').value);
+        for(const name of ['package','consultations','sessions','messages','manifest']) set(name,running || !state.currentBatchId);
+        force.disabled = running;
+    }
+
+    function readCurrentContext() {
+        if (isBusy()) throw Error('请等当前操作结束。');
+        clearHints();
+        inHistory = false;
+        singleResult = false;
+        const page = detectCurrentPerformancePage();
+        state.currentPage = page;
+        state.currentQuery = null;
+        state.currentBatchId = '';
+        ui('.sycm-exporter-summary').textContent = '';
+        try {
+            if (!SUPPORTED_PAGE_KEYS.has(page.key)) throw Error('请先在生意参谋打开「服务 → 绩效明细」，选一个明细标签。');
+            const q = detectExportQuery(page.key);
+            state.currentQuery = q;
+            const task = state.queryQueue.find(i=>sameQuery(i,q) && i.shopId);
+            state.currentBatchId = task?.batchId || '';
+            renderQuery(q);
+            return q;
+        } catch (e) {
+            ui('.sycm-exporter-query').textContent = '暂未读取到当前范围';
+            stepFeedback('detect', e.code === 'query_not_found' ?
+                '请先在网页选择日期和' + page.label + '，等列表刷新后点「读取当前查询」。' : e.message,true);
+            return null;
+        } finally { renderQueue(); }
+    }
+
+    function onListResponse(record) {
+        if (!state.modal || isBusy() || inHistory || record.http_status !== 200 ||
+            !Object.values(PAGE_ADAPTERS).some(a => a.path === record.pathname)) return;
+        clearTimeout(watching);
+        watching = setTimeout(() => {
+            if (!state.modal || isBusy() || inHistory) return;
+            const page = detectCurrentPerformancePage();
+            if (PAGE_ADAPTERS[page.key]?.path !== record.pathname) return;
+            const latest = [...state.observedRequests].reverse().find(r=>r.pathname===record.pathname);
+            if (latest !== record) return;
+            try {
+                const next = queryFromUrl(page.key, record._rawUrl);
+                if (!sameQuery(next,state.currentQuery)) readCurrentContext();
+            } catch (_) { readCurrentContext(); }
+        }, 120);
+    }
+
+    function attachActions() {
+        const action = (name, handler, feedback = '') => {
+            actionButton(name).onclick = async () => {
+                try { await handler(); }
+                catch (e) { if (feedback) stepFeedback(feedback,e.message,true); else setStatus(e.message,true); }
+                finally { renderControls(); }
+            };
+        };
+        const close = () => {
+            if (isBusy() || !state.modal) return;
+            clearTimeout(watching);
+            state.modal.remove();
+            state.modal = null;
+            document.getElementById('sycm-product-chat-exporter-launch')?.focus({preventScroll:true});
+        };
+        const help = () => {
+            const guide = ui('#journey-how');
+            guide.hidden = !guide.hidden;
+            actionButton('help').setAttribute('aria-expanded', String(!guide.hidden));
+            if (!guide.hidden) ui('.sycm-exporter-card').scrollTop = 0;
+        };
+        action('help',help);
+        action('close',close);
+        state.modal.addEventListener('keydown',e=>{
+            if(e.key!=='Escape' || e.defaultPrevented) return;
+            e.stopPropagation();
+            if (!ui('#journey-how').hidden) { help(); actionButton('help').focus(); }
+            else close();
+        });
+        for (const tab of state.modal.querySelectorAll('[data-step]')) tab.onclick = () => {
+            const section = ui('[data-section="' + tab.dataset.step + '"]');
+            section.scrollIntoView({block:'start',behavior:'instant'});
+            section.querySelector('button:not(:disabled):not([hidden])')?.focus({preventScroll:true});
+        };
+        action('detect',async()=>{
+            const q = readCurrentContext();
+            if (!q || queueRangeMismatch()) return;
+            const present = state.queryQueue.some(item=>sameQuery(item,q));
+            stepFeedback('detect','✓ 已读取' + pageName(q) + (present ? '，已在队列中。' : '。下一步点「加入当前类别」。'));
+        },'detect');
+        action('queue-add',()=>addCurrentQueryToQueue(false),'queue-add');
+        action('switch-range',()=>addCurrentQueryToQueue(true),'switch');
+        action('queue-clear',async()=>{
+            if (isBusy() || !window.confirm('清空当前队列？仅移除本次选择，其他日期队列和已采集数据都会保留。')) return;
+            await commitQueue([]);
+            stepFeedback('queue-add','当前队列已清空，可以重新加入类别。');
+        },'queue-add');
+        action('queue-run',async()=>{
+            clearHints();
+            if (inHistory || !readCurrentContext()) return;
+            if (queueRangeMismatch()) return;
+            singleResult = false;
+            const selected = state.currentQuery;
+            await runQueryQueue();
+            // A queue may finish on a different category from the one visible on the site.
+            const page = detectCurrentPerformancePage();
+            let changed = page.key !== selected.pageKey || !sameQuery(selected, state.currentQuery);
+            try { changed ||= !sameQuery(selected, detectExportQuery(page.key)); }
+            catch (_) { changed = true; }
+            if (changed) {
+                const status = ui('.sycm-exporter-status');
+                const message = status.textContent, failed = state.lastError;
+                readCurrentContext();
+                if (!queueRangeMismatch()) setStatus(message, Boolean(failed));
+            }
+        });
+        const single = async retry => {
+            if (state.runningPromise && state.pauseRequested) {
+                state.pauseRequested = false;
+                state.phase = 'running';
+                setStatus('继续运行…');
+                renderControls();
+                return;
+            }
+            if (!retry && !inHistory && !readCurrentContext()) return;
+            if (queueRangeMismatch()) return;
+            clearHints();
+            await runExport(retry);
+            singleResult = Boolean(state.currentBatchId && await dbGet('batches',state.currentBatchId));
+            renderQueue();
+        };
+        action('start',()=>single(false));
+        action('retry',()=>single(true));
+        action('pause',()=>{state.pauseRequested=true;setStatus('将在当前请求结束后暂停…');});
+        action('stop',()=>{
+            state.queueStopRequested=true;state.stopRequested=true;state.pauseRequested=false;
+            for(const controller of state.requestControllers) controller.abort();
+            setStatus('正在停止，等待本机保存完成…');
+        });
+        const save = async (name,queue,toWorkbench=false) => {
+            exportFeedback=name;
+            stepFeedback(name,'正在整理文件，请保持本页打开…');
+            try { await exportPackage(queue,toWorkbench); }
+            finally { exportFeedback=''; }
+        };
+        action('old-zip',()=>save('switch',true),'switch');
+        action('queue-package',()=>save('export',!singleResult),'export');
+        action('workbench-save',()=>save('export',!singleResult,true),'export');
+        action('package',()=>exportPackage(false));
+        action('diagnostic',()=>downloadDiagnostic());
+        ['consultations','sessions','messages','manifest'].forEach((name,i)=>action(name,()=>exportSingle(i)));
+        action('history-refresh',refreshHistory);
+        action('history-load',loadHistorySelection);
+        ui('[data-role="history"]').onchange=renderControls;
+        ui('[data-role="force-refresh"]').onchange=renderControls;
     }
 
     function renderProgress() {
@@ -2591,7 +3044,7 @@
         const cacheHits = sessions.filter(session => session.cache_hit).length;
         state.modal.querySelector('.sycm-exporter-summary').textContent = `记录 ${summary.saved_consultation_count}/${summary.platform_record_count} ｜ 聊天 ${summary.unique_chat_count} ｜ 缓存 ${cacheHits} ｜ 无聊天键 ${summary.no_chat_key_count} ｜ 成功 ${summary.success_count} ｜ 空 ${summary.empty_count} ｜ 失败 ${summary.failed_count} ｜ 未处理 ${summary.unprocessed_count} ｜ 消息 ${summary.saved_message_count} ｜ 数量异常 ${summary.message_mismatch_count}`;
         if (summary.list_conflict_count) state.modal.querySelector('.sycm-exporter-summary').textContent += ` ｜ 明细冲突 ${summary.list_conflict_count}`;
-        if (summary.complete && batch.status === 'complete') setStatus(`本查询采集完成，可保存到工作台或下载 ZIP 备份。${summary.no_chat_key_count ? `其中 ${summary.no_chat_key_count} 条明细无聊天键（含静默下单或缺少关联字段），不代表都有聊天。` : ''}`);
+        if (!inHistory && !state.lastError && summary.complete && batch.status === 'complete') setStatus(`当前类别已采集完成。${summary.no_chat_key_count ? `其中 ${summary.no_chat_key_count} 条明细无聊天键（含静默下单或缺少关联字段），不代表都有聊天。` : ''}`);
     }
 
     function renderQuery(query) {
@@ -2603,102 +3056,17 @@
             query.params.cstStatus ? `状态代码 ${query.params.cstStatus}` : ''
         ].filter(Boolean);
         const pageLabel = PERFORMANCE_PAGES.find(page => page.key === query.pageKey)?.label || '';
-        state.modal.querySelector('.sycm-exporter-query').textContent = `${pageLabel} ｜ 店铺 ${query.shopId || '待核对'} ｜ 范围：${query.startDate} 至 ${query.endDate}${filters.length ? ` ｜ ${filters.join(' ｜ ')}` : ' ｜ 全部当前筛选'}`;
+        const text = ui('.sycm-exporter-query');
+        const title = document.createElement('strong');
+        title.textContent = pageLabel + '　' + rangeText(query);
+        const line = document.createElement('div');
+        line.textContent = (query.shopId && query.shopId !== 'unverified' ? '店铺 ' + query.shopId : '采集时核对店铺') +
+            ' · ' + (filters.length ? filters.join('、') : '沿用网页筛选');
+        text.replaceChildren(title,line);
         state.modal.querySelector('[data-action="consultations"]').textContent = query.pageKey === 'product' ? '商品咨询 CSV' : `${pageLabel.replace(/明细$/, '')}记录 CSV`;
     }
 
-    function readCurrentContext() {
-        if (isBusy()) throw new ExporterError('busy', '运行期间不能替换当前任务；请先停止');
-        const currentPage = detectCurrentPerformancePage();
-        state.currentPage = currentPage;
-        state.currentQuery = null;
-        state.currentBatchId = '';
-        if (state.modal) {
-            state.modal.querySelector('.sycm-exporter-query').textContent = `当前页面：${currentPage.label} ｜ 正在读取当前查询…`;
-            state.modal.querySelector('.sycm-exporter-summary').textContent = '记录 0 ｜ 聊天 0 ｜ 无聊天键 0 ｜ 成功 0 ｜ 空 0 ｜ 失败 0 ｜ 消息 0';
-            state.modal.querySelector('[data-action="consultations"]').textContent = currentPage.key === 'product' ? '商品咨询 CSV' : `${currentPage.label.replace(/明细$/, '')}记录 CSV`;
-        }
-        if (!SUPPORTED_PAGE_KEYS.has(currentPage.key)) {
-            const apiResources = currentApiResources();
-            state.modal.querySelector('.sycm-exporter-query').textContent = `当前页面：${currentPage.label} ｜ 捕获同源接口结构 ${apiResources.length} 条 ｜ 尚未接入正式导出`;
-            setStatus(apiResources.length
-                ? '诊断信息已读取。请点击“下载诊断”交给工程师适配；当前不会导出业务数据。'
-                : '尚未捕获接口。请刷新页面或改变筛选条件让页面重新查询，然后再点“读取当前查询”。', !apiResources.length);
-            renderControls();
-            return null;
-        }
-        const query = detectExportQuery(currentPage.key);
-        state.currentQuery = query;
-        state.currentBatchId = query.batchId;
-        renderQuery(query);
-        renderQueue();
-        setStatus(`已读取${currentPage.label}查询，可开始采集。`);
-        renderControls();
-        return query;
-    }
 
-    function stepFeedback(action, message, error = false) {
-        const banner = state.modal?.querySelector('[data-feedback="' + action + '"]');
-        if (!banner) return;
-        banner.textContent = message;
-        banner.dataset.state = error ? 'error' : 'success';
-        banner.hidden = !message;
-    }
-
-    function attachActions() {
-        const action = (name, handler) => {
-            state.modal.querySelector(`[data-action="${name}"]`).onclick = async () => {
-                try { await handler(); } catch (error) {
-                    if (name === 'detect' || name === 'queue-add') stepFeedback(name, error.message, true);
-                    else setStatus(error.message, true);
-                } finally { renderControls(); }
-            };
-        };
-        action('close', async () => { if (isBusy()) return; state.modal.remove(); state.modal = null; });
-        action('detect', async () => {
-            stepFeedback('detect', '');
-            stepFeedback('queue-add', '');
-            const query = readCurrentContext();
-            if (!query) {
-                stepFeedback('detect', '未读取到可采集的查询，请确认当前明细页和筛选条件。', true);
-                return;
-            }
-            stepFeedback('detect', '✓ 已读取' + state.currentPage.label + '。下一步点“加入当前类别”。');
-            await refreshSummary();
-        });
-        action('start', async () => {
-            if (state.runningPromise && state.pauseRequested) {
-                state.pauseRequested = false;
-                state.phase = 'running';
-                setStatus('继续运行…');
-                renderControls();
-                return;
-            }
-            await runExport(false);
-        });
-        action('pause', async () => { state.pauseRequested = true; setStatus('将在当前请求结束后暂停…'); renderControls(); });
-        action('stop', async () => { state.queueStopRequested = true; state.stopRequested = true; state.pauseRequested = false; for (const controller of state.requestControllers) controller.abort(); setStatus('正在取消请求，等待已开始的本地保存完成…'); });
-        action('retry', async () => { await runExport(true); });
-        action('queue-add', async () => {
-            stepFeedback('queue-add', '');
-            stepFeedback('detect', '');
-            await addCurrentQueryToQueue();
-            stepFeedback('queue-add', '✓ ' + state.currentPage.label + '已加入队列。可继续添加类别，或运行队列。');
-        });
-        action('queue-run', runQueryQueue);
-        action('queue-clear', async () => { if (isBusy()) return; state.queryQueue = []; await persistQueue(); renderQueue(); renderControls(); setStatus('队列已清空；历史导出数据保留。'); });
-        action('diagnostic', async () => downloadDiagnostic());
-        action('consultations', () => exportSingle(0));
-        action('sessions', () => exportSingle(1));
-        action('messages', () => exportSingle(2));
-        action('manifest', () => exportSingle(3));
-        action('package', () => exportPackage(false));
-        action('queue-package', () => exportPackage(true));
-        action('workbench-save', () => exportPackage(true, true));
-        action('history-refresh', refreshHistory);
-        action('history-load', loadHistorySelection);
-        state.modal.querySelector('[data-role="history"]').onchange = renderControls;
-    }
 
     async function refreshHistory() {
         if (!state.modal || isBusy()) return;
@@ -2726,7 +3094,10 @@
         state.currentPage = PERFORMANCE_PAGES.find(page => page.key === batch.page_key);
         state.currentBatchId = batch.id;
         renderQuery(state.currentQuery);
-        setStatus('已载入历史任务，可下载；旧版结果也将按新版完整性规则复核。');
+        clearHints();
+        inHistory = singleResult = true;
+        renderQueue();
+        setStatus('正在查看历史任务。要回到网页当前日期，请点「读取当前查询」。');
         await refreshSummary();
         renderControls();
     }
@@ -2740,15 +3111,17 @@
         document.body.appendChild(modal);
         state.modal = modal;
         attachActions();
+        inHistory = singleResult = false;
+        actionButton('help').focus({preventScroll:true});
         renderQueue();
         renderControls();
-        try {
-            if (isBusy()) { if (state.currentQuery) renderQuery(state.currentQuery); renderProgress(); }
-            else { const query = readCurrentContext(); if (query) refreshSummary().catch(() => {}); }
-        } catch (error) {
-            setStatus(error.message, true);
-        }
-        restoreQueue().then(refreshHistory).catch(error => setStatus(error.message, true));
+
+
+        restoreQueue().then(async () => {
+            if (!state.modal || isBusy()) return;
+            readCurrentContext();
+            await refreshHistory();
+        }).catch(error => setStatus(error.message,true));
     }
 
     function isTargetPage(locationLike) {

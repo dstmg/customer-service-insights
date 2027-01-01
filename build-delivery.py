@@ -5,7 +5,7 @@ import hashlib,json
 root=Path(__file__).resolve().parent
 out=root/'交付'
 out.mkdir(exist_ok=True)
-names=['manifest.json','background.js','index.html','style.css','core.js','zip.js','packed-data.js','app.js','import-worker.js','local-ai.js','history-core.js','history-store.js','collector.js','collector-bridge.js','collector-transport.js','inbox.js','icons/icon-16.png','icons/icon-32.png','icons/icon-48.png','icons/icon-128.png','安装与使用.md']
+names=['manifest.json','vendor/yz-author.js','vendor/yz-controls.css','background.js','index.html','style.css','core.js','zip.js','packed-data.js','app.js','import-worker.js','local-ai.js','history-core.js','history-store.js','collector.js','collector-bridge.js','collector-transport.js','inbox.js','icons/icon-16.png','icons/icon-32.png','icons/icon-48.png','icons/icon-128.png','安装与使用.md']
 version=json.loads((root/'workbench/manifest.json').read_text(encoding='utf-8'))['version']
 archive=out/f'运营之旅_客服洞察工作台_{version}_采集归档版.zip'
 with ZipFile(archive,'w',ZIP_DEFLATED) as z:

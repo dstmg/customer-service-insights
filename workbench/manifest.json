@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "运营之旅 · 客服洞察工作台",
-  "version": "0.9.3",
+  "version": "0.9.4",
   "description": "在生意参谋采集六类绩效与聊天，保存到本机工作台，支持历史去重和脱敏分析任务导出。",
   "permissions": [
     "storage"
