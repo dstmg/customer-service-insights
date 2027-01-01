@@ -11,9 +11,8 @@
 
 .detail-launch{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:12px;margin:20px 0}.detail-launch a{display:grid;gap:4px;padding:16px;border:1px solid var(--line);border-radius:8px;text-decoration:none;color:var(--ink)}.detail-launch a:hover{border-color:var(--accent)}.detail-launch span{color:var(--accent)}.detail-tabs [role=tablist]{display:flex;flex-wrap:wrap;gap:8px;margin:16px 0;border-bottom:1px solid var(--line)}.detail-tabs [role=tab]{font:inherit;border:0;background:white;padding:8px 12px;cursor:pointer;color:var(--ink-2);border-bottom:2px solid transparent}.detail-tabs [aria-selected=true]{color:var(--accent);border-color:var(--accent)}
 
-.detail-launch{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:12px;margin:20px 0}.detail-launch a{display:grid;gap:4px;padding:16px;border:1px solid var(--line);border-radius:8px;text-decoration:none;color:var(--ink)}.detail-launch a:hover{border-color:var(--accent)}.detail-launch span{color:var(--accent)}.detail-tabs [role=tablist]{display:flex;flex-wrap:wrap;gap:8px;margin:16px 0;border-bottom:1px solid var(--line)}.detail-tabs [role=tab]{font:inherit;border:0;background:white;padding:8px 12px;cursor:pointer;color:var(--ink-2);border-bottom:2px solid transparent}.detail-tabs [aria-selected=true]{color:var(--accent);border-color:var(--accent)}
-
 body{background:#fafafa;color:#1a1a1a}header{background:white;position:sticky;top:0;z-index:10;gap:20px;height:68px}.wordmark{font-size:23px;letter-spacing:.08em;color:#2b59c3}.brand-product{font-size:13px;color:#5b6b86;border-left:1px solid #dce3ee;padding-left:20px}.layout{gap:40px}nav{background:white;top:92px;max-height:calc(100vh - 116px);overflow:auto}nav a[aria-current]{background:#e8f4fd;color:#123b8f}main{background:white;padding:24px;border:1px solid #dce3ee;border-radius:8px}h1{font-size:36px;font-weight:650}article{border:0;border-top:1px solid #dce3ee;border-radius:0;padding:20px 0}.meta,small{color:#5b6b86}@media(max-width:680px){header{height:auto;padding:12px 16px;gap:12px}.wordmark{font-size:20px}.brand-product{padding-left:12px;font-size:12px}.layout{padding:16px}main{padding:16px}h1{font-size:27px}}
+figure.chart-list{margin:16px 0}.chart-list li{align-items:center}.chart-list strong{font-size:15px}blockquote{background:#f7f9fc;border-color:#2b59c3;white-space:pre-wrap}.notice{line-height:1.9}a{color:var(--accent)}@media(max-width:680px){.detail-launch{grid-template-columns:repeat(2,minmax(0,1fr))}nav{max-height:none}}
 </style><header><strong class="wordmark">运营之旅</strong><span class="brand-product">客服聊天记录分析</span></header><div class="layout"><nav aria-label="报告目录"></nav><main><div class="report-tools" hidden><label>想先看什么 <select id="report-goal"></select></label></div><div id="main"></div><div class="report-status" role="status"></div></main></div>
 <script src="report-data.js"></script><script>
 const nav = document.querySelector('nav');
@@ -53,29 +52,6 @@ goal.addEventListener('change', () => {
 });
 addEventListener('hashchange', openChapter);
 openChapter();
-
-for (const group of main.querySelectorAll('[data-detail-tabs]')) {
-  const tabs = [...group.querySelectorAll('[role=tab]')];
-  function selectTab(selected) {
-    for (const tab of tabs) {
-      const active = tab === selected;
-      tab.setAttribute('aria-selected', String(active));
-      tab.tabIndex = active ? 0 : -1;
-      document.getElementById(tab.getAttribute('aria-controls')).hidden = !active;
-    }
-  }
-  for (const tab of tabs) {
-    tab.addEventListener('click', () => selectTab(tab));
-    tab.addEventListener('keydown', event => {
-      const index = tabs.indexOf(tab);
-      const next = {ArrowLeft:(index+tabs.length-1)%tabs.length,ArrowRight:(index+1)%tabs.length,Home:0,End:tabs.length-1}[event.key];
-      if (next === undefined) return;
-      event.preventDefault();
-      selectTab(tabs[next]);
-      tabs[next].focus();
-    });
-  }
-}
 
 for (const group of main.querySelectorAll('[data-detail-tabs]')) {
   const tabs = [...group.querySelectorAll('[role=tab]')];
