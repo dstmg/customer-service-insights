@@ -196,3 +196,23 @@ test('records with unknown business dates stay in the library but are excluded f
     assert.ok(merged.warnings.some(warning => warning.includes('业务日期')));
     assert.equal(sliceDataset(merged, data.start, data.end).batches[0].records.length, 0);
 });
+
+test('cross-month payments are separate from current-month order creation and messages',()=>{
+  const t=fixture({page:'transaction',rows:[row('id','2026-11-10','a',{'订单创建时间':'2026-11-10 22:00:00','付款时间':'2026-11-11 01:00:00'})]});
+  const report=sliceDataset(t,'2026-11-11','2026-11-11');
+  assert.equal(report.paymentCarryIn.length,1);
+  assert.equal(report.batches[0].records.length,0);assert.equal(report.chats.length,0);
+});
+test('overlapping product status and case edits keep newer row even when imported in reverse order',()=>{
+  for(const page of ['product','after_sale']){
+    const src=(id,stamp)=>fixture({id,page,rows:[row(id,'2026-11-10','k',{'商品ID':'sku','结束时间':'2026-11-10 10:01:00','售后单ID':'cid','咨询状态代码':stamp})]});
+    const a=src('old',1),b=src('new',2);
+    a.batches[0].manifest.exported_at='2026-12-10T10:00:00Z';
+    b.batches[0].manifest.exported_at='2027-01-01T10:00:00Z';
+    for(const ds of [[a,b],[b,a]]){
+      const batch=mergeDatasets(ds).batches[0];
+      assert.deepEqual(batch.records.map(r=>r['明细记录ID']),['new']);
+      assert.equal(batch.recordSources.new.length,2);
+    }
+  }
+});

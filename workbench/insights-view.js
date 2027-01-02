@@ -1,3 +1,4 @@
+import {createPerformance} from './performance-view.js';
 import {summarize} from './insights.js';
 import {PAGES} from './core.js';
 const $=id=>document.getElementById(id);
@@ -25,7 +26,7 @@ export function createInsights({showChat,esc,fmt,table}){
       const {chat:c}=e;
       const at=e.at>=0?e.at:0;
       const line=(index,label)=>'<p><b>'+label+'</b>'+esc(cut(c.messages[index].text||'[非文本消息]'))+'</p>';
-      const parts=[c.date,c.staff,c.categories.map(p=>PAGES[p]).join(' / '),e.seconds!=null?(e.later?'后续等待 ':'首回 ')+duration(e.seconds):''];
+      const parts=[c.date,e.owner||c.staff,c.categories.map(p=>PAGES[p]).join(' / '),e.seconds!=null?(e.later?'后续等待 ':'首回 ')+duration(e.seconds):''];
       return '<article><div><span>'+esc(parts.filter(Boolean).join(' · '))+'</span><button data-view="'+i+'">看完整聊天 →</button></div>'+
         line(at,c.messages[at].sender_role==='buyer'?'买家':c.messages[at].sender_role==='seller'?'客服':'消息')+
         (e.reply>at?line(e.reply,'客服'):'')+(e.again!=null?line(e.again,'追问'):'')+'</article>';
@@ -69,7 +70,9 @@ export function createInsights({showChat,esc,fmt,table}){
       label();box.append(more);
     }
   }
+  const board=createPerformance({review,esc,fmt,duration});
   function clear(){
+    board.clear();
     if(dialog.open)dialog.close();
     for(const m of mounts.splice(0))m.destroy();
     actions.length=0;
@@ -78,6 +81,7 @@ export function createInsights({showChat,esc,fmt,table}){
   function update(data,staff,focus,label){
     clear();
     const s=summarize(data,staff,focus);
+    board.update(data,staff,s.team);
     const scope=label||staff||'全部客服';
     const root=$('priorities');
     root.className='insight-grid';
@@ -189,9 +193,9 @@ export function createInsights({showChat,esc,fmt,table}){
       performance.className='issue-matrix follow-review';
       const eligible=s.team.reduce((t,a)=>t+a.eligible.length,0),paid=s.team.reduce((t,a)=>t+a.paid.length,0);
       const asked=s.team.reduce((t,a)=>t+a.asked.length,0);
-      performance.innerHTML='<h3>聊天转化率与回复时长</h3><p class="insight-note">'+
-        (eligible?'咨询后能关联付款的聊天占 '+pct(paid,eligible)+'（'+fmt(paid)+' / '+fmt(eligible)+' 段）。另有 '+fmt(asked-eligible)+' 段买家发言聊天缺时间或成交覆盖，未计入。':'当前没有能同时核对咨询时间和成交覆盖的聊天，转化率显示为 —。')+' 点击数量查看原话。</p>'+
-        table(['客服','聊天转化率','关联付款 / 可核对','未关联付款','平均首回','平均每轮回复','有效轮次','30 秒内首回','未见首回 / 有买家发言'],s.team.map(a=>[
+      performance.innerHTML='<h3>同键付款段占比与回复时长</h3><p class="insight-note">'+
+        (eligible?'同键且买家发言后有付款的聊天占 '+pct(paid,eligible)+'（'+fmt(paid)+' / '+fmt(eligible)+' 段）。另有 '+fmt(asked-eligible)+' 段买家发言聊天缺时间或成交覆盖，未计入。':'当前没有能同时核对咨询时间和成交覆盖的聊天，占比显示为 —。')+' 点击数量查看原话。</p>'+
+        table(['客服','同键付款段占比','关联付款 / 可核对','未关联付款','平均首回','平均每轮回复','有效轮次','30 秒内首回','未见首回 / 有买家发言'],s.team.map(a=>[
           esc(a.name),a.conversion===null?'—':'<strong>'+pct(a.paid.length,a.eligible.length)+'</strong><div style="height:4px;background:#e9edfa;margin-top:4px"><div style="height:100%;background:#4862ef;width:'+(100*a.conversion)+'%"></div></div>',
           a.eligible.length?link(a.paid,a.name+' · 咨询后关联付款')+' / '+fmt(a.eligible.length):'—',
           a.eligible.length?link(a.unmatched,a.name+' · 未关联付款（可能跨日、跨客服或缺少关联信息）'):'—',
@@ -199,7 +203,7 @@ export function createInsights({showChat,esc,fmt,table}){
           a.waits.length?link(a.fast,a.name+' · 30 秒内首回')+' / '+fmt(a.waits.length)+'（'+pct(a.fast.length,a.waits.length)+'）':'—',
           a.asked.length?link(a.noReply,a.name+' · 未见首回')+' / '+fmt(a.asked.length):'—'
         ]))+
-        '<details><summary>转化和回复怎么算？</summary><p class="insight-note">按接待聊天键去重，仅统计有买家发言且成交明细完整覆盖该日的可计时聊天。同一聊天键在首次发言后有付款时间就计一次，含后续退款。静默订单、跨天或转接可能无法关联。受原筛选范围影响，未关联不代表没买，此比例不能替代平台询单转化率。</p><p class="insight-note">连续买家消息算一轮，从第一条算到下一条客服回复。平均首回、30 秒内首回只看首轮可计时的聊天，每轮平均按全部有效轮次计算。未回复单列，夜间等待和自动回复可能影响时长。</p></details>';
+        '<details><summary>同键付款和回复怎么算？</summary><p class="insight-note">按接待聊天键去重，仅统计有买家发言且成交明细完整覆盖该日的可计时聊天。同一聊天键在首次发言后有付款时间就计一次，含后续退款。静默订单、跨天或转接可能无法关联。受原筛选范围影响，未关联不代表没买，此比例不能替代平台询单转化率。</p><p class="insight-note">连续买家消息算一轮，从第一条算到下一条客服回复。平均首回、30 秒内首回只看首轮可计时的聊天，每轮平均按全部有效轮次计算。未回复单列，夜间等待和自动回复可能影响时长。</p></details>';
       service.prepend(performance);
       const follow=document.createElement('section');
       follow.className='issue-matrix follow-review';
@@ -230,5 +234,5 @@ export function createInsights({showChat,esc,fmt,table}){
       ]))+'<p class="insight-note">人数按每位客服的买家匿名 ID 去重，* 表示部分缺失。消息按接待关联聊天统计，剔除可识别的平台通知，可能含自动回复。首回从买家首次发言算到下一条客服消息，只计时间有效的对话。提问未见回复仅表示当前记录中未找到后续客服消息。</p>';
     }else service.innerHTML='<p class="insight-note">当前范围没有接待明细，无法统计接待量和首回时间。</p>';
   }
-  return {update,clear,review};
+  return {update,clear,review,showBoard:board.show};
 }

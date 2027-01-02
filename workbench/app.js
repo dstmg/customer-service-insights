@@ -4,7 +4,7 @@ import {checkZipSize} from './zip.js';
 import {inboxList,inboxRemove} from './inbox.js';
 import {identity,deleteSnapshot,saveSnapshot,listSnapshots,getSnapshot,hasSnapshot,listMetadata,archiveId,expandArchive} from './history-store.js';
 import {datasetFingerprint} from './local-ai.js';
-import {PAGES,TOPICS,isPlatformMessage,categoryRecords,dailyCounts} from './core.js';
+import {rowStaff,chatStaff,PAGES,TOPICS,isPlatformMessage,categoryRecords,dailyCounts} from './core.js';
 const $=id=>document.getElementById(id),fmt=n=>Number(n).toLocaleString('zh-CN');
 const state={data:null,metric:'reception',staff:'',search:'',category:'',topic:'',page:0,selected:new Set(),line:false,values:true,reports:[],busy:false,localJobs:[],pendingLocal:null};
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -79,6 +79,7 @@ function switchTab(tab){for(const b of $('tabs').querySelectorAll('button')){b.c
   const active=$('tabs').querySelector('.active');
   if(active)active.scrollIntoView({inline:'nearest',block:'nearest'});
   if(tab==='ai')review.activate();
+  if(tab==='performance'&&state.data)insightView.showBoard();
   if(tab==='overview'&&state.data)renderChart();
 }
 function analysisScopeLabel(){return [state.category?PAGES[state.category]+'类':'全部类别',state.staff&&'客服：'+state.staff,state.topic&&'主题：'+state.topic,state.search&&'搜索：'+state.search].filter(Boolean).join(' / ');}
@@ -95,7 +96,7 @@ function buyerTopics(c){
   }
   return topicCache.get(c);
 }
-function filterChats(){return state.data.chats.filter(c=>(!state.staff||c.staff===state.staff)&&(!state.category||c.categories.includes(state.category))&&(!state.topic||buyerTopics(c).has(state.topic))&&(!state.search||searchText(c).includes(state.search.toLowerCase())));}
+function filterChats(){return state.data.chats.filter(c=>(!state.staff||chatStaff(state.data,c)===state.staff)&&(!state.category||c.categories.includes(state.category))&&(!state.topic||buyerTopics(c).has(state.topic))&&(!state.search||searchText(c).includes(state.search.toLowerCase())));}
 function renderChart(){
   if(!state.data.batches.some(b=>b.manifest.page_key===state.metric)){$('chart').innerHTML='<div class="empty"><p>未导入此类明细，无法展示趋势。</p></div>';$('chart-caption').textContent=PAGES[state.metric]+'明细 · 数据未提供';$('daily-table').innerHTML='未导入此类数据';return;}
   const values=dailyCounts(state.data,state.metric,state.staff);
@@ -122,9 +123,9 @@ function bars(target,chats){const counts=TOPICS.map(([name])=>({name,value:chats
 function renderData(){
   const d=state.data;if(!d)return;review.onData();$('empty').hidden=true;$('workspace').hidden=!$('ai').hidden;$('subtitle').textContent=`店铺 ${d.shop} · ${d.start} 至 ${d.end} · 本机数据`;$('period').textContent=`${d.start} ～ ${d.end}`;$('scope-label').textContent=state.staff?`客服：${state.staff}`:'全部客服 · 按明细记录计数';
   const icons=['▤','⇄','↗','☆','◇','↶'];$('metrics').innerHTML=Object.entries(PAGES).map(([key,label],i)=>{const b=d.batches.find(b=>b.manifest.page_key===key),count=categoryRecords(d,key,state.staff).length;return `<button class="metric ${state.metric===key?'active':''}" data-metric="${key}" aria-pressed="${state.metric===key}"><span class="metric-label"><span class="metric-icon">${icons[i]}</span>${label}${key==='product'?'咨询':'记录'}</span><strong>${b?fmt(count):'—'}</strong><small>${b?'明细条数':'未导入'}</small></button>`;}).join('');
-  renderChart();const chats=d.chats.filter(c=>!state.staff||c.staff===state.staff);bars('topic-bars',chats);bars('needs-topics',chats);
-  const missing=d.batches.reduce((n,b)=>n+b.records.filter(r=>r['采集状态']==='no_chat_key').length,0),allMessages=d.messageCount??d.chats.reduce((sum,c)=>sum+c.messages.length,0);
-  $('attention').innerHTML=`<div class="attention-item"><div><strong>${fmt(chats.filter(c=>c.messages.length).length)} 段含消息聊天</strong><p>全部数据去重后 ${fmt(allMessages)} 条消息；筛选影响聊天列表</p></div><button data-goto="evidence">查看聊天</button></div><div class="attention-item"><div><strong>${fmt(missing)} 条明细缺聊天关联字段</strong><p>不直接算作采集失败，也不能分析其对话</p></div><button data-goto="data">核对覆盖</button></div><div class="attention-item"><div><strong>从具体聊天生成经营建议</strong><p>选择会话或当前筛选，导出给本机 AI</p></div><button data-goto="analysis-export">导出分析包</button></div>`;
+  renderChart();const chats=d.chats.filter(c=>!state.staff||chatStaff(state.data,c)===state.staff);bars('topic-bars',chats);bars('needs-topics',chats);
+  const missing=d.batches.reduce((n,b)=>n+b.records.filter(r=>r['采集状态']==='no_chat_key').length,0),allMessages=chats.reduce((sum,c)=>sum+c.messages.length,0);
+  $('attention').innerHTML=`<div class="attention-item"><div><strong>${fmt(chats.filter(c=>c.messages.length).length)} 段含消息聊天</strong><p>当前客服范围去重后 ${fmt(allMessages)} 条消息；筛选影响聊天列表</p></div><button data-goto="evidence">查看聊天</button></div><div class="attention-item"><div><strong>${fmt(missing)} 条明细缺聊天关联字段</strong><p>不直接算作采集失败，也不能分析其对话</p></div><button data-goto="data">核对覆盖</button></div><div class="attention-item"><div><strong>从具体聊天生成经营建议</strong><p>选择会话或当前筛选，导出给本机 AI</p></div><button data-goto="analysis-export">导出分析包</button></div>`;
   $('outcome-summary').innerHTML=['transaction','lost'].map(p=>{
     const rows=categoryRecords(d,p,state.staff),keys=new Set(rows.map(r=>r['聊天键']).filter(Boolean));
     const known=d.batches.some(b=>b.manifest.page_key===p);
@@ -153,7 +154,7 @@ function syncInsights(chats){
   lastInsights={data,filter};
 }
 function renderChats(){if(!state.data)return;review.refresh();$('analysis-category').textContent='聊天范围：'+analysisScopeLabel();$('all-categories').classList.toggle('selected',!state.category);const chats=filterChats();syncInsights(chats);const pages=Math.max(1,Math.ceil(chats.length/chatPageSize()));state.page=Math.min(state.page,pages-1);const page=currentChatPage(chats);$('chat-count').textContent=`${fmt(chats.length)} 段 · 含空聊天`;$('filter-name').textContent=[state.topic,state.category&&PAGES[state.category],state.search&&`搜索：${state.search}`].filter(Boolean).join(' / ');
-  $('chat-table').innerHTML=table(['选择','日期 / 客服','关联类别','买家首句 / 消息数','操作'],page.map(c=>[`<input type="checkbox" aria-label="选择 ${c.id}" data-select="${c.id}" ${state.selected.has(c.id)?'checked':''} ${!c.messages.length||state.busy?'disabled':''}>`,`${esc(c.date||'日期未知')}<span class="minor">${esc(c.staff)} · ${c.id}</span>`,c.categories.map(p=>`<span class="tag">${PAGES[p]}</span>`).join(''),`<span class="preview">${esc(c.preview.slice(0,100))}</span><span class="minor">${fmt(c.messages.length)} 条消息</span>`,`<button class="link" data-chat="${c.id}">查看聊天</button>`]));
+  $('chat-table').innerHTML=table(['选择','日期 / 客服','关联类别','买家首句 / 消息数','操作'],page.map(c=>[`<input type="checkbox" aria-label="选择 ${c.id}" data-select="${c.id}" ${state.selected.has(c.id)?'checked':''} ${!c.messages.length||state.busy?'disabled':''}>`,`${esc(c.date||'日期未知')}<span class="minor">${esc(chatStaff(state.data,c))} · ${c.id}</span>`,c.categories.map(p=>`<span class="tag">${PAGES[p]}</span>`).join(''),`<span class="preview">${esc(c.preview.slice(0,100))}</span><span class="minor">${fmt(c.messages.length)} 条消息</span>`,`<button class="link" data-chat="${c.id}">查看聊天</button>`]));
   $('page-label').textContent=`${state.page+1} / ${pages}`;$('prev').disabled=state.page===0;$('next').disabled=state.page>=pages-1;
   const eligible=page.filter(chat=>chat.messages.length);
   const selectedHere=eligible.filter(chat=>state.selected.has(chat.id)).length;
@@ -171,7 +172,7 @@ function showChat(id,index){
   $('chat-title').textContent=id+' · '+c.categories.map(p=>PAGES[p]).join(' / ');
   function draw(){
     const from=page*size;
-    $('chat-meta').textContent=c.date+' · '+c.staff+' · '+fmt(c.messages.length)+' 条消息';
+    $('chat-meta').textContent=c.date+' · '+chatStaff(state.data,c)+' · '+fmt(c.messages.length)+' 条消息';
     $('chat-turns').hidden=c.messages.length<=size;
     $('chat-block').textContent=(page+1)+' / '+Math.ceil(c.messages.length/size);
     $('chat-back').disabled=!page;
@@ -220,7 +221,7 @@ async function importFile(file){
     return false;
   }finally{busy(false);$('zip-input').value='';renderChats();}
 }
-function populateStaff(){const names=[...new Set([...state.data.chats.map(c=>c.staff),...categoryRecords(state.data,'reception').map(r=>r['客服显示名']||r['客服账号']||'未标明')])].sort();$('staff').innerHTML='<option value="">全部客服</option>'+names.map(s=>`<option>${esc(s)}</option>`).join('');}
+function populateStaff(){const names=[...new Set([...state.data.chats.map(c=>chatStaff(state.data,c)),...categoryRecords(state.data,'reception').map(r=>rowStaff(state.data,r))])].sort();$('staff').innerHTML='<option value="">全部客服</option>'+names.map(s=>`<option>${esc(s)}</option>`).join('');}
 $('tabs').onclick=e=>{const b=e.target.closest('[data-tab]');if(b){switchTab(b.dataset.tab);window.scrollTo(0,0);}};
 for(const id of ['import-button','empty-import'])$(id).onclick=()=>$('zip-input').click();$('zip-input').onchange=async e=>{const files=[...e.target.files];let failed=0;for(const file of files){const result=await importFile(file);if(result===false)failed++;}if(files.length>1)status(`已处理 ${files.length} 个数据包，失败 ${failed} 个。历史批次已保存，可合并本店历史。`,failed>0);};
 $('staff').onchange=e=>{state.staff=e.target.value;state.page=0;renderData();};

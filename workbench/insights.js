@@ -1,4 +1,4 @@
-import {isPlatformMessage,categoryRecords} from './core.js';
+import {isPlatformMessage,categoryRecords,rowStaff,chatStaff,localTime,localISO,paidTime,silentOrder} from './core.js';
 
 // Each intent is counted at most once per exported chat key.
 const intents=[
@@ -46,11 +46,7 @@ function recurringTerms(data){
   }
   return frequencies.get(data);
 }
-function time(m){
-  const raw=String(m.timestamp||m.timestamp_raw||'').trim();
-  if(!/^\d{4}-\d\d-\d\d[T ]\d\d:\d\d/.test(raw))return NaN;
-  return Date.parse(raw.replace(' ','T')+(/Z$|[+-]\d\d:?\d\d$/.test(raw)?'':'+08:00'));
-}
+const time=m=>localTime(m.timestamp||m.timestamp_raw);
 function inspect(c){
   if(cache.has(c))return cache.get(c);
   const topics=new Map();
@@ -150,7 +146,7 @@ function add(map,key,name,entry,tip=''){
   const row=map.get(key);
   row.value++;row.entries.push(entry);
 }
-const staffName=r=>r['客服显示名']||r['客服账号']||'未标明';
+
 export function summarize(data,staff='',focus=null){
   const questions=new Map(),raw=new Map(),lost=new Map(),products=new Map(),lostProducts=new Map(),afterSales=new Map(),refunds=new Map();
   const hours=Array.from({length:24},(_,i)=>({name:String(i).padStart(2,'0')+' 时',value:0,entries:new Set()}));
@@ -162,18 +158,21 @@ export function summarize(data,staff='',focus=null){
   const visible=focus?new Set(focus):null;
   // The sale export may use an account label instead of the reception nickname.
   // A chat key encodes shop, account, buyer and day. Never join by masked nickname.
+  const staffName=r=>rowStaff(data,r);
   const agents=new Map(), receptionByKey=new Map(),payments=new Map();
   const sale=data.batches.find(b=>b.manifest.page_key==='transaction');
   const days=sale?.coverageDays ? new Set(sale.coverageDays) : null;
   function covered(day){
-    if(!sale||!day)return false;
+    if(!sale||!day||!paymentSchema)return false;
     if(days)return days.has(day);
     const m=sale.manifest;
     return m.complete===true && day>=(m.query_start_date||data.start) && day<=(m.query_end_date||data.end);
   }
+  const paymentSchema=!sale?.records.length||sale.records.some(r=>Object.hasOwn(r,'付款时间')&&Object.hasOwn(r,'聊天键'));
   for(const row of sale?.records||[]){
-    const key=row['聊天键'],paid=time({timestamp:row['付款时间']});
-    if(blank(key)||!Number.isFinite(paid)||/等待买家付款|未付款|未支付/.test(row['支付状态']||''))continue;
+    const key=row['聊天键'],paid=paidTime(row);
+    const payDay=localISO(paid).slice(0,10);
+    if(blank(key)||!Number.isFinite(paid)||silentOrder(row)||payDay<data.start||payDay>data.end)continue;
     if(!payments.has(key))payments.set(key,[]);
     payments.get(key).push({paid,row});
   }
@@ -190,7 +189,7 @@ export function summarize(data,staff='',focus=null){
     const a=agents.get(name);
     a.records++;
     if(blank(row['买家匿名ID']))a.missing++;else a.people.add(row['买家匿名ID']);
-    const h=/[T ]([01]?\d|2[0-3]):[0-5]\d/.exec(row['开始时间']||'');
+    const h=/T(\d\d):/.exec(localISO(localTime(row['开始时间'])));
     if(h){
       const slot=hours[Number(h[1])];slot.value++;a.loadByHour[Number(h[1])]++;
       if(row['聊天键'])slot.entries.add(row['聊天键']);
@@ -198,11 +197,11 @@ export function summarize(data,staff='',focus=null){
   }
   for(const c of data.chats){
     const rec=receptionByKey.get(c.key);
-    const owner=rec?staffName(rec):c.staff;
+    const owner=rec?staffName(rec):chatStaff(data,c);
     if(staff&&owner!==staff)continue;
     const s=inspect(c);
     if(!c.messages.length)continue;
-    const base={chat:c,at:s.first,reply:s.reply};
+    const base={chat:c,at:s.first,reply:s.reply,owner,wait:s.wait};
     const topics=topicsOf(s);
     byKey.set(c.key,base);
     if(!visible||visible.has(c)){
@@ -227,6 +226,8 @@ export function summarize(data,staff='',focus=null){
     if(c.categories.includes('lost'))for(const q of topics)add(lost,q.index,q.name,{...base,...q},q.tip);
     const a=rec===null?null:agents.get(owner);
     if(a&&c.categories.includes('reception')){
+      base.topics=topics;
+      base.sent=s.sent;
       a.roundCount+=s.roundCount;a.roundSeconds+=s.roundSeconds;
       if(s.first>=0){
         a.asked.push(base);
@@ -236,9 +237,10 @@ export function summarize(data,staff='',focus=null){
         const day=Number.isFinite(start)?new Date(start+28800000).toISOString().slice(0,10):'';
         if(rec&&covered(day)){
           a.eligible.push(base);
-          const hit=payments.get(c.key)?.some(({paid,row})=>paid>=start &&
+          const matches=payments.get(c.key)?.filter(({paid,row})=>paid>=start &&
             ['客服账号ID','买家匿名ID'].every(k=>blank(rec[k])||blank(row[k])||rec[k]===row[k]));
-          (hit?a.paid:a.unmatched).push(base);
+          if(matches?.length)base.orders=matches.map(m=>m.row);
+          (base.orders?a.paid:a.unmatched).push(base);
         }
       }
       a.chats.push(base);a.buyer+=s.buyer;a.sent+=s.sent;

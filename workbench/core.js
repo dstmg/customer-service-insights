@@ -111,9 +111,52 @@ export function dayRange(start,end){
 // Derived indexes stay out of persisted data and are released with the dataset.
 const indexes=new WeakMap();
 function indexOf(data){let index=indexes.get(data);if(!index){index={chat:new Map(data.chats.map(c=>[c.key,c])),rows:new Map(),daily:new Map()};indexes.set(data,index);}return index;}
+// Derive identities without changing the saved import or its analysis fingerprint.
+const staffIndexes=new WeakMap();
+const value=v=>['','-','—'].includes(String(v??'').trim())?'':String(v).trim();
+export const silentOrder=r=>r['采集状态']==='silent_no_chat'||/^'?-1$/.test(value(r['客服账号ID']))||value(r['客服账号'])==='静默';
+function staffIndex(data){
+  if(staffIndexes.has(data))return staffIndexes.get(data);
+  const identities=new Map(),aliases=new Map(),chats=new Map(),labels=new Map(),names=new Map();
+  const batches=data.batches.slice().sort((a,b)=>Number(b.manifest.page_key==='reception')-Number(a.manifest.page_key==='reception'));
+  for(const batch of batches)for(const r of batch.records){
+    const id=value(r['客服账号ID']),account=value(r['客服账号']),display=value(r['客服显示名']);
+    if(!id||silentOrder(r))continue;
+    if(!identities.has(id))identities.set(id,{display,account});
+    const entry=identities.get(id);
+    entry.display||=display;entry.account||=account;
+    if(account)aliases.set(account,aliases.has(account)&&aliases.get(account)!==id?null:id);
+  }
+  for(const {display,account} of identities.values()){
+    const label=display||account||'未标明';
+    names.set(label,(names.get(label)||0)+1);
+  }
+  const seen=new Map();
+  for(const [id,{display,account}] of [...identities].sort(([a],[b])=>a.localeCompare(b))){
+    const label=display||account||'未标明';
+    seen.set(label,(seen.get(label)||0)+1);
+    labels.set(id,names.get(label)>1?label+' · 账号 '+seen.get(label):label);
+  }
+  const label=r=>silentOrder(r)?'静默':labels.get(value(r['客服账号ID'])||aliases.get(value(r['客服账号'])))||value(r['客服显示名'])||value(r['客服账号'])||'未标明';
+  for(const b of batches)for(const r of b.records){
+    const k=r['聊天键'];if(k&&(!chats.has(k)||chats.get(k)==='未标明'))chats.set(k,label(r));
+  }
+  const result={label,chats};staffIndexes.set(data,result);return result;
+}
+export const rowStaff=(data,r)=>staffIndex(data).label(r);
+export const chatStaff=(data,c)=>staffIndex(data).chats.get(c.key)||c.staff||'未标明';
+export function localTime(raw){
+  const s=String(raw??'').trim();
+  if(!/^\d{4}-\d\d-\d\d[T ](?:[01]\d|2[0-3]):[0-5]\d/.test(s))return NaN;
+  const day=s.slice(0,10),d=Date.parse(day+'T00:00:00Z');
+  if(!Number.isFinite(d)||new Date(d).toISOString().slice(0,10)!==day)return NaN;
+  return Date.parse(s.replace(' ','T')+(/Z$|[+-]\d\d:?\d\d$/.test(s)?'':'+08:00'));
+}
+export const localISO=ms=>Number.isFinite(ms)?new Date(ms+28800000).toISOString().slice(0,19):'';
+export const paidTime=r=>/等待买家付款|未付款|未支付/.test(r['支付状态']||'')?NaN:localTime(r['付款时间']);
 export function categoryRecords(data,page,staff=''){
   const index=indexOf(data),key=JSON.stringify([page,staff]);
-  if(!index.rows.has(key))index.rows.set(key,data.batches.filter(b=>b.manifest.page_key===page).flatMap(b=>b.records).filter(r=>!staff||(r['客服显示名']||r['客服账号']||'未标明')===staff));
+  if(!index.rows.has(key))index.rows.set(key,data.batches.filter(b=>b.manifest.page_key===page).flatMap(b=>b.records).filter(r=>!staff||rowStaff(data,r)===staff));
   return index.rows.get(key);
 }
 export function dailyCounts(data,page,staff=''){

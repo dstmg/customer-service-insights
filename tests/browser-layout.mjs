@@ -31,7 +31,7 @@ for(const [page,ids] of Object.entries({reception:lines.map((_,i)=>i),product:[0
     const agent=i<7?'客服一':'客服二';
     const item=[1,1,1,1,2,2,3,4,5,6,7,8][i];
     const product=['','城市通勤双肩包 15.6 英寸独立电脑仓 防泼水面料 轻量大容量旅行背包','无线降噪耳机 长续航版','不锈钢真空保温杯 480ml','免打孔伸缩置物架','便携式充电宝 10000mAh 双接口快充','棉麻休闲衬衫 夏季限定色'][item]||'示例';
-    rows.push([page+i,'key'+i,'success',agent,time+'00:00+08:00','buyer'+Math.floor(i/2),10501002000+item,product,i===6?0:15].join(','));
+    rows.push([page+i,'key'+i,'success',agent,time+'00:00+08:00','buyer'+Math.floor(i/2),10501002000+item,product,i===6?0:15,time+'15:00+08:00','已回复','买家发起',page==='transaction'?time+'12:00+08:00':'',page==='transaction'?'order'+i:'',page==='transaction'?80+i:'',page==='quality'?(i===2?'不满意':'满意'):''].join(','));
     sessions.push('key'+i+','+lines[i].length);
     lines[i].forEach((text,j)=>messages.push(JSON.stringify({chat_key:'key'+i,global_message_id:i+'-'+j,text,
       sender_role:j===0||j===2&&(i===0||i===1)?'buyer':'seller',date:day,timestamp:time+String(j&&i===0?j+2:i===1&&j===3?6:j<2?j:2+Math.floor(j/60)).padStart(2,'0')+':'+String(j<2?0:j%60).padStart(2,'0')+'+08:00'})));
@@ -39,7 +39,7 @@ for(const [page,ids] of Object.entries({reception:lines.map((_,i)=>i),product:[0
   const prefix=page+'/sycm_'+page+'_';
   files[prefix+'export_manifest_x.json']=JSON.stringify({page_key:page,shop_id:'示例店铺',query_start_date:day,query_end_date:day,
     saved_consultation_count:ids.length,platform_record_count:ids.length,saved_message_count:messages.length,unique_chat_count:ids.length,complete:true});
-  files[prefix+'records_x.csv']=['明细记录ID,聊天键,采集状态,客服显示名,开始时间,买家匿名ID,商品ID,商品标题,实际退款金额',...rows].join('\n');
+  files[prefix+'records_x.csv']=['明细记录ID,聊天键,采集状态,客服显示名,开始时间,买家匿名ID,商品ID,商品标题,实际退款金额,结束时间,未回复,客服先回复,付款时间,订单ID,下单金额,评价分数',...rows].join('\n');
   files[prefix+'chat_sessions_x.csv']=['聊天键,消息数',...sessions].join('\n');
   files[prefix+'messages_x.jsonl']=messages.join('\n');
 }
@@ -64,10 +64,43 @@ try{
   await $('#zip-input').setInputFiles(file);await $('#workspace').waitFor();
   for(const width of [1360,1140,820,390]){
     await app.setViewportSize({width,height:880});
-    for(const tab of ['overview','needs','lost','service','product','data','ai']){
+    for(const tab of ['overview','needs','lost','performance','service','product','data','ai']){
       await $('[data-tab="'+tab+'"]').click();
       await app.evaluate(()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r))));
       await fit(width+' '+tab);
+      if(tab==='performance'){
+        const mode=i=>$('#performance .pf-menu button').nth(i).click();
+        const check=async()=>{await fit('performance');assert.equal(await $('#performance .pf-grid tbody tr').count(),2);};
+        await check();
+        assert.match(await $('#performance .pf-kpis').innerText(),/非静默付款买家/);
+        await $('#pf-rank').selectOption('assignedPeople');
+        await $('#pf-bars button').first().click();
+        assert.equal(await $('#pf-person').count(),1);
+        await $('#pf-person').selectOption('0');
+        await fit('person');
+        if(width===1360)await shot('person');
+        await $('#pf-topics button').first().click();
+        await $('#review-dialog').waitFor();await app.keyboard.press('Escape');
+        await mode(1);await check();
+        assert.match(await $('.pf-receipt').innerText(),/335/);
+        assert.equal(await $('#performance input[type="file"],#performance textarea').count(),0);
+        assert.doesNotMatch(await $('#performance').innerText(),/导入绩效表|粘贴表格|导入或核对/);
+        await $('.pf-sort').first().click();
+        if(width===1360){
+          const [download]=await Promise.all([app.waitForEvent('download'),$('.pf-export').click()]);
+          const csv=await readFile(await download.path(),'utf8');
+          assert(csv.includes('客服一')&&csv.includes('客服二')&&!csv.includes('buyer0')&&!csv.includes('order1')&&!csv.includes('多久到'));
+        }
+        await mode(2);await check();
+        await mode(3);await check();
+        const tile=$('#pf-heat button').filter({hasText:/[1-9]/}).first();
+        await tile.click();await $('#review-dialog').waitFor();await app.keyboard.press('Escape');
+        await mode(0);
+        await $('#staff').selectOption('客服一');
+        assert.equal(await $('.pf-grid tbody tr').count(),1);
+        await $('#staff').selectOption('');
+        await app.evaluate(()=>window.scrollTo(0,0));
+      }
       if(tab==='lost'){
         const span=await $('#outcome-summary').evaluate(e=>e.children[1].getBoundingClientRect().right-e.getBoundingClientRect().right);
         assert(Math.abs(span)<2);
@@ -97,6 +130,6 @@ try{
     assert.equal(await $('#ai-query-rank .vz-row').count(),5);
     await $('#ai-question').fill('');assert(!await $('#ai-query-rank').isVisible());
   }
-  assert.deepEqual(errors,[]);console.log('PASS seven pages x four widths, product search, paging, drilldown, chat, after-sales vs refunds, local product query');
+  assert.deepEqual(errors,[]);console.log('PASS eight pages x four widths, product search, paging, drilldown, chat, after-sales vs refunds, local product query');
 } catch(e){console.log(errors);await app?.screenshot({path:path.join(dir,'error.png')}).catch(()=>{});throw e;}
 finally{await ctx.close();}

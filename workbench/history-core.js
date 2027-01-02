@@ -1,4 +1,4 @@
-import {PAGES, TOPICS, isPlatformMessage} from './core.js';
+import {PAGES, TOPICS, isPlatformMessage,localISO,paidTime} from './core.js';
 
 // History is a derived view. The original ZIP snapshots remain the source of truth.
 const DAY = 86400000;
@@ -167,6 +167,15 @@ function finalize({shop, start, end, categories, chats, messages, sources, alias
 }
 
 /** Later array entries override the same category+record ID or chat key+message ID. */
+// Some exports assign a new record ID when a consultation status or a source number changes.
+function stableBusinessKey(page,row){
+    const fields=page==='product'?['聊天键','商品ID','开始时间','结束时间']:
+        page==='after_sale'?['售后单ID']:
+        page==='transaction'?['订单ID','商品ID','买家匿名ID']:null;
+    if(!fields||!fields.every(k=>row[k]&& !['-','—','0'].includes(row[k])))return null;
+    return JSON.stringify(fields.map(k=>row[k]));
+}
+
 export function mergeDatasets(datasets) {
     if (!Array.isArray(datasets) || !datasets.length) throw Error('请先选择至少一份历史数据');
     const shop = datasets[0]?.shop;
@@ -216,19 +225,37 @@ export function mergeDatasets(datasets) {
                 for (const day of source.observedDays || []) if (validDate(day)) category.observedDays.add(day);
                 for (const day of source.coverageDays || []) if (validDate(day)) category.coverageDays.add(day);
             }
+            const identity=category.businessKeys??=new Map();
+            const stamp=batch.manifest.exported_at||data.importedAt||'';
+            const seen=new Set();
             for (const row of batch.records) {
                 const id = row['明细记录ID'];
                 if (typeof id !== 'string' || !id) throw Error('历史明细缺少记录ID');
                 stats.inputRecords++;
-                const old = category.records.get(id);
-                if (old) {
+                const business=stableBusinessKey(page,row);
+                const prior=business?identity.get(business):undefined;
+                const previous=category.records.has(id)?id:prior;
+                const old=category.records.get(previous);
+                if(business){
+                    // Do not merge two rows that coexist in the same export.
+                    if(seen.has(business)&&previous!==id)identity.set(business,null);
+                    else if(prior!==null)identity.set(business,id);
+                    seen.add(business);
+                }
+                const matching=old&&(previous===id||identity.get(business)===id);
+                if(matching&&previous!==id)category.records.delete(previous);
+                if (matching) {
                     stats.duplicateRecords++;
                     if (canonical(old.row) !== canonical(row)) { changedRecords.add(JSON.stringify([page, id])); stats.recordChangeEvents++; }
                 }
                 const fallback = inputChats.get(row['聊天键'])?.date || batch.recordDates?.[id] || '';
                 const date = recordBusinessDate(row, page, fallback);
                 const rowSources = batch.recordSources?.[id] || [fallbackSource.id];
-                category.records.set(id, {row: clone(row), date, sourceIds: unique([...(old?.sourceIds || []), ...rowSources])});
+                const sourceIds=unique([...(matching?old.sourceIds:[]),...rowSources]);
+                if(matching&&stamp&&old.stamp&&Date.parse(stamp)<Date.parse(old.stamp)){
+                    category.records.set(previous,{...old,sourceIds});
+                    if(business)identity.set(business,previous);
+                }else category.records.set(id,{row:clone(row),date,sourceIds,stamp});
                 if (!date) warnings.push(`${PAGES[page]}存在无法确定业务日期的记录，日期截取时将排除`);
             }
         }
@@ -276,6 +303,11 @@ export function sliceDataset(data, start, end) {
         sources: new Map(merged.sources.map(source => [source.id, source])),
         aliases: new Map(merged.sourceAliases.map(alias => [JSON.stringify([alias.sourceId, alias.originalId, alias.chatKey]), alias])),
         warnings: [...merged.warnings], stats: {...merged.mergeStats}, importedAt: merged.importedAt});
+    // Keep creation-date records untouched; bring prior orders into the payment ledger only.
+    const sales=merged.batches.find(b=>b.manifest.page_key==='transaction');
+    const carry=[...(sales?.records||[]),...(merged.paymentCarryIn||[])].filter(row=>
+        !inside(recordBusinessDate(row,'transaction'))&&inside(localISO(paidTime(row)).slice(0,10)));
+    if(carry.length)result.paymentCarryIn=carry.map(row=>clone(row));
     // finalize makes empty conversation placeholders for record keys. Remove those
     // whose known consultation date lies outside the selected period.
     const excluded = new Set(merged.chats.filter(chat => !inside(chat.date)).map(chat => chat.key));

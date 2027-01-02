@@ -19,6 +19,10 @@ function* fingerprintParts(data){
     }
     yield ']]';comma=',';
   }
+  if(data.paymentCarryIn?.length){
+    yield '],[';
+    for(let i=0;i<data.paymentCarryIn.length;i++)yield (i?',':'')+JSON.stringify(data.paymentCarryIn[i]);
+  }
   yield ']]';
 }
 async function digest(blob){

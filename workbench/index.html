@@ -1,10 +1,10 @@
 <!doctype html>
 <html lang="zh-CN">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>客服洞察 · 运营之旅</title><link rel="icon" href="icons/icon-32.png"><link rel="stylesheet" href="vendor/yz-controls.css"><link rel="stylesheet" href="style.css"><link rel="stylesheet" href="review.css"></head>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>客服洞察 · 运营之旅</title><link rel="icon" href="icons/icon-32.png"><link rel="stylesheet" href="vendor/yz-controls.css"><link rel="stylesheet" href="style.css"><link rel="stylesheet" href="review.css"><link rel="stylesheet" href="performance.css"></head>
 <body>
 <header class="page-head">
-  <div class="heading"><div><h1><img src="icons/icon-48.png" width="32" height="32" alt="" style="vertical-align:middle;margin-right:10px">店铺客服洞察 <span>· 经营分析工作台</span></h1><p id="subtitle">从真实聊天出发，找到值得改进的经营问题</p></div><div class="head-actions yz-ui"><button id="return-shop" class="yz-btn" title="关闭工作台并回到原来的绩效明细页">← 返回生意参谋</button><span class="edition">运营之旅 / 0.13.0</span><button class="yz-btn" id="show-guide" aria-haspopup="dialog">使用方法</button><span id="author"></span></div></div>
-  <nav id="tabs" aria-label="分析主题"><button data-tab="overview" class="active">核心趋势</button><button data-tab="needs">买家需求</button><button data-tab="lost">成交与流失</button><button data-tab="service">客服复盘</button><button data-tab="product">商品与售后</button><button data-tab="ai">AI 深度分析</button><button data-tab="data">数据管理</button></nav>
+  <div class="heading"><div><h1><img src="icons/icon-48.png" width="32" height="32" alt="" style="vertical-align:middle;margin-right:10px">店铺客服洞察 <span>· 经营分析工作台</span></h1><p id="subtitle">从真实聊天出发，找到值得改进的经营问题</p></div><div class="head-actions yz-ui"><button id="return-shop" class="yz-btn" title="关闭工作台并回到原来的绩效明细页">← 返回生意参谋</button><span class="edition">运营之旅 / 0.14.2</span><button class="yz-btn" id="show-guide" aria-haspopup="dialog">使用方法</button><span id="author"></span></div></div>
+  <nav id="tabs" aria-label="分析主题"><button data-tab="overview" class="active">核心趋势</button><button data-tab="needs">买家需求</button><button data-tab="lost">成交与流失</button><button data-tab="performance">客服绩效</button><button data-tab="service">客服复盘</button><button data-tab="product">商品与售后</button><button data-tab="ai">AI 深度分析</button><button data-tab="data">数据管理</button></nav>
 </header>
 <main>
   <section class="toolbar" aria-label="筛选和导入">
@@ -81,6 +81,7 @@
     </section>
     <section id="needs" class="tab-panel" hidden><h2>买家需求 <span>按当前聊天筛选统计，点击数字核对原句</span></h2><div id="question-rank"></div><h3>按关键词找聊天</h3><p class="insight-note">下方按客服统计关键词提及，点主题可筛选聊天。</p><div id="needs-topics" class="topic-list"></div></section>
     <section id="lost" class="tab-panel" hidden><h2>成交与流失 <span>按客服筛选和平台分类统计，不受聊天搜索影响</span></h2><div id="outcome-summary" class="summary-lines"></div><div id="loss-rank"></div><div class="section-actions"><button data-filter="transaction">查看成交关联聊天</button><button data-filter="lost">查看流失关联聊天</button><button data-filter="">查看全部聊天</button></div></section>
+    <section id="performance" class="tab-panel" hidden aria-label="客服绩效看板"></section>
     <section id="service" class="tab-panel" hidden><h2>客服复盘 <span>按客服筛选和接待明细统计，不受聊天搜索影响</span></h2><div id="service-summary"></div><div id="staff-table"></div></section>
     <section id="product" class="tab-panel" hidden><h2>商品与售后 <span>按客服筛选和商品明细统计，不受聊天搜索影响</span></h2><div id="item-rank"></div><h3>咨询商品</h3><div id="product-table"></div><h3>售后原因 · 平台原字段</h3><div id="refund-table"></div></section>
     <section id="data" class="tab-panel" hidden>
@@ -145,7 +146,7 @@
         <li><strong>点「运行队列」</strong><p>保持网页打开，等需要的类别都显示「已完成」。换月份时按提示新建队列，原进度保留。切回原日期，重新读取就能恢复。</p></li>
         <li><strong>按用途选一种</strong><p>看统计和聊天原文，选「保存到工作台并打开」。已有完整 ZIP，直接点「导入 ZIP 备份」。</p><p>「AI 深度分析」先在本机筛选。查看统计无需密钥。需要 AI 复核时，再填自己的 DeepSeek 密钥，核对脱敏内容和费用。关窗后可从「查看 / 继续」恢复。也可以把「下载整个队列 ZIP 备份」得到的文件交给装有「客服聊天记录分析」技能的 AI 工具。只分析选中聊天，在工作台点「导出聊天分析包」生成脱敏 JSON。</p></li>
       </ol>
-      <p class="small">复盘时，在「买家需求」看本店常问，在「客服复盘」看首回之后的等待，在「商品与售后」找值得补充到商品页的问题。点数字核对聊天原话。</p>
+      <p class="small">点「客服绩效」查看团队对比、订单和接待压力。点姓名看个人复盘，点数字查原话。可导出不含聊天正文的绩效 CSV。在「买家需求」看本店常问，在「客服复盘」看首回之后的等待，在「商品与售后」找值得补充到商品页的问题。点数字核对聊天原话。</p>
       <div class="guide-prompt">用客服聊天记录分析技能分析这个 ZIP，生成复盘报告。</div>
       <p class="small">原始 ZIP 含店铺和买家信息，请勿公开分享。单个 ZIP 和解压后总量均不超过 1 GiB。</p>
     </div>

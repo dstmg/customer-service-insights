@@ -2592,7 +2592,7 @@
     function panelHtml() {
         return `<div class="sycm-exporter-card" role="region" aria-label="绩效聊天导出">
   <div class="sycm-exporter-header" title="拖动标题移动，双击复位">
-    <div><span class="sycm-exporter-brand">运营之旅 · 客服洞察　v0.13.0</span><strong>绩效聊天导出</strong></div>
+    <div><span class="sycm-exporter-brand">运营之旅 · 客服洞察　v0.14.2</span><strong>绩效聊天导出</strong></div>
     <button data-action="help" aria-expanded="false" aria-controls="journey-how">使用方法</button>
     <button data-action="fold" aria-label="收起面板" title="收起面板" aria-expanded="true">−</button>
     <button data-action="close" aria-label="关闭面板">×</button>
