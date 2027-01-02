@@ -63,7 +63,7 @@ export function createReview({state,filterChats,analysisScopeLabel,showChat,swit
   function refresh(){
     const busy=running();
     historyLock();
-    for(const id of ['import-button','empty-import','zip-input','history-open','history-merge','history-range','clear-data','receive-collection']){
+    for(const id of ['import-button','empty-import','zip-input','disk-old','disk-delete','history-open','history-merge','history-range','clear-data','receive-collection']){
       const el=document.getElementById(id);
       if(!state.busy&&el)el.disabled=busy;
     }

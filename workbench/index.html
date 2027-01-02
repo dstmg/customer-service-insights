@@ -3,7 +3,7 @@
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>客服洞察 · 运营之旅</title><link rel="icon" href="icons/icon-32.png"><link rel="stylesheet" href="vendor/yz-controls.css"><link rel="stylesheet" href="style.css"><link rel="stylesheet" href="review.css"></head>
 <body>
 <header class="page-head">
-  <div class="heading"><div><h1><img src="icons/icon-48.png" width="32" height="32" alt="" style="vertical-align:middle;margin-right:10px">店铺客服洞察 <span>· 经营分析工作台</span></h1><p id="subtitle">从真实聊天出发，找到值得改进的经营问题</p></div><div class="head-actions yz-ui"><button id="return-shop" class="yz-btn" title="关闭工作台并回到原来的绩效明细页">← 返回生意参谋</button><span class="edition">运营之旅 / 0.12.4</span><button class="yz-btn" id="show-guide" aria-haspopup="dialog">使用方法</button><span id="author"></span></div></div>
+  <div class="heading"><div><h1><img src="icons/icon-48.png" width="32" height="32" alt="" style="vertical-align:middle;margin-right:10px">店铺客服洞察 <span>· 经营分析工作台</span></h1><p id="subtitle">从真实聊天出发，找到值得改进的经营问题</p></div><div class="head-actions yz-ui"><button id="return-shop" class="yz-btn" title="关闭工作台并回到原来的绩效明细页">← 返回生意参谋</button><span class="edition">运营之旅 / 0.13.0</span><button class="yz-btn" id="show-guide" aria-haspopup="dialog">使用方法</button><span id="author"></span></div></div>
   <nav id="tabs" aria-label="分析主题"><button data-tab="overview" class="active">核心趋势</button><button data-tab="needs">买家需求</button><button data-tab="lost">成交与流失</button><button data-tab="service">客服复盘</button><button data-tab="product">商品与售后</button><button data-tab="ai">AI 深度分析</button><button data-tab="data">数据管理</button></nav>
 </header>
 <main>
@@ -107,6 +107,16 @@
           <select id="history-select" aria-label="历史批次"><option value="">选择已保存批次</option></select>
           <button id="history-open">打开历史批次</button>
         </div>
+      </section>
+      <section class="history-group">
+        <h3>清理工作台历史</h3>
+        <p id="disk-stats"></p>
+        <div class="section-actions history-tools">
+          <select id="disk-old" aria-label="选择要删除的工作台批次"></select>
+          <button id="disk-delete">删除所选批次</button>
+        </div>
+        <p>当前批次已保护。删除前请确认留有 ZIP，批次内的本地任务和旧报告也会删除。其他批次、独立 AI 记录及原始 ZIP 保留。采集记录请在生意参谋的「存储管理」单独清理。</p>
+        <p id="disk-note" role="status"></p>
       </section>
       <section id="history-monthly" hidden><h3>按月对照 · 明细条数与完整覆盖天数</h3><div id="history-months"></div></section>
       <h2>数据完整性 <span>导出完成与聊天可分析覆盖率是两件事</span></h2><div id="coverage-table"></div><p class="footnote">完整性来自实际文件与导出清单交叉核对；未进行平台在线对账。缺少聊天键、静默下单和空聊天会分别保留。</p><div class="section-actions"><button id="clear-data">清除当前工作区（历史保留）</button><span class="muted">分享插件请使用干净安装包，请勿附带店铺数据和聊天记录。</span></div></section>

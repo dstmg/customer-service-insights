@@ -94,3 +94,17 @@ test('a shop phrase with a common intent remains visible; filters keep the uncla
   assert.ok(s.questions.some(r=>r.name==='褪色'&&r.value===2));
   assert.equal(s.other.length,1);assert.equal(s.other[0].at,3);
 });
+
+test('payment after first buyer only, one per key despite label changes, timing by turn',()=>{
+  const t='2026-10-01T10:00:', stamp=n=>t+n+'+08:00';
+  const c=chat('q',[['问题','buyer',stamp('00')],['补充','buyer',stamp('03')],['答','seller',stamp('12')],['好','buyer',stamp('20')],['收到','seller',stamp('40')]]),b=chat('b',[['请问','buyer',stamp('21')]]),u=chat('u',[['在吗']]);
+  const reception=[c,b,u].map(v=>({'聊天键':v.key,'客服显示名':v.staff,'客服账号ID':'a'}));
+  const pay={'聊天键':'q','客服账号ID':'a','客服显示名':'别名','付款时间':stamp('30')};
+  const d=data([c,b,u],{reception,transaction:[pay,pay,{...pay,聊天键:'b',付款时间:stamp('01')},{...pay,聊天键:'b',客服账号ID:'z'}]});
+  assert.equal(summarize(d).team[0].conversion,null);
+  const sale=d.batches[1];sale.coverageDays=['2026-10-01'];
+  const a=summarize(d,'小甲').team[0];
+  assert.equal(a.conversion,0.5);assert.equal(a.eligible.length,2);assert.equal(a.noReply.length,2);
+  assert.equal(a.meanReply,16);assert.equal(a.meanFirst,12);assert.equal(a.fast.length,1);
+  sale.coverageDays=[];assert.equal(summarize(d).team[0].conversion,null);
+});

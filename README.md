@@ -4,9 +4,17 @@
 
 Chrome 采集工作台与跨类目客服聊天分析 Skill。
 
-**[下载 Chrome 插件 0.12.4](https://github.com/dstmg/customer-service-insights/raw/refs/heads/main/downloads/customer-insights-chrome-0.12.4.zip)** · [安装与使用](workbench/安装与使用.md) · [下载分析 Skill V16](https://github.com/dstmg/customer-service-insights/raw/refs/heads/main/downloads/customer-chat-review-v16.zip)
+**[下载 Chrome 插件 0.13.0](https://github.com/dstmg/customer-service-insights/raw/refs/heads/main/downloads/customer-insights-chrome-0.13.0.zip)** · [安装与使用](workbench/安装与使用.md) · [下载分析 Skill V16](https://github.com/dstmg/customer-service-insights/raw/refs/heads/main/downloads/customer-chat-review-v16.zip)
 
-## 0.12.4 能帮你看什么
+## 0.13.0 · 清理历史、接着采集、看客服绩效
+
+- **采集前后看空间**　展开「存储管理」。显示的是生意参谋本站的浏览器配额估算，实际磁盘空间还要看系统。剩余配额低于 512 MiB 时提醒，低于 64 MiB 或写入空间不足时暂停。浏览器可能无法提前反映磁盘已满。
+- **接着采**　腾出空间后回到同一店铺、日期和筛选，读取当前查询，必要时恢复原队列，点「继续运行队列」。单类任务点「仅采当前类别」。连接已断开时先刷新。保留本站数据，勿勾选强制刷新。已写入且仍有效的记录会复用，未落盘、过期或校验不符的部分会补采。
+- **删旧记录**　生意参谋采集窗 → 存储管理 → 选店铺和日期 → 备份所选 → 确认 ZIP 已保存可用 → 清理所选。当前队列和未完成任务不参与删除。也可只清共享缓存。工作台 → 数据管理 → 清理工作台历史可单独删除非当前批次。删除不可撤销，工作台的合并视图、原始批次、采集端和 AI 记录分开保存。
+- **客服复盘**　聊天转化率按可计时、成交数据完整覆盖且买家有发言的接待聊天去重。仅关联同一聊天键、买家发言后有付款时间的记录，多笔算一段，包含后续退款。跨日、转接和筛选会影响结果。未关联不代表没买，不能替代平台询单转化率。
+- **回复时长**　连续买家发言合并为一轮，计算平均首回、平均每轮等待、30 秒内首回、未见首回、每段客服消息数及每人最忙时段。点数量可核对原话。自动回复和夜间等待会影响结果。以上统计都在本机完成，无需调用模型。
+
+## 工作台能帮你看什么
 
 - **先看本机统计**　买家常问什么、哪些商品常被咨询、什么时候最忙、各客服接待和回复了多少，都能在工作台查看。点开排行可以核对聊天原话。流失、售后和实际退款分开看。
 - **需要逐句复盘时**　打开「AI 深度分析」，选择范围，先点「本机检查 / 预览费用」。使用自己的 DeepSeek API Key，核对将要发送的内容，确认授权后再开始。可在工作台导出离线 HTML 报告。
@@ -24,7 +32,7 @@ Chrome 采集工作台与跨类目客服聊天分析 Skill。
 
 **窗口挡住日期时**　按住采集窗标题拖动，双击复位。工作台可移动和缩放，点「返回生意参谋」回到原页。
 
-**换月份**　核对新日期，按面板提示新建队列。原队列保存在本机。切回原日期，重新读取后点「恢复这段日期的队列」。[下载上一版 0.9.4](downloads/customer-insights-chrome-0.9.4.zip)
+**换月份**　核对新日期，按面板提示新建队列。原队列保存在本机。切回原日期，重新读取后点「恢复这段日期的队列」。[下载上一版 0.12.4](downloads/customer-insights-chrome-0.12.4.zip)
 
 ## 聊天分析 Skill V16
 
@@ -46,7 +54,7 @@ Chrome 采集工作台与跨类目客服聊天分析 Skill。
 - 大文件自动压缩，导入时显示进度。超过上限仍可下载备份，建议按日期或类别分包后导入。
 - 0.9.3 曾用 Chrome 和 24.3 万条模拟消息测试下载、导入、直接保存和历史恢复。压缩包约 719 MiB，解压后约 1007 MiB。大包需要较多内存和磁盘空间。
 
-**升级请保留原安装目录，不要卸载。** 等采集结束，解压安装包，把新版「客服洞察工作台」内的文件覆盖到原来含 `manifest.json` 的目录。在 `chrome://extensions` 里点「重新加载」，再刷新生意参谋和工作台页面。确认工作台右上角显示 0.12.4。
+**升级请保留原安装目录，不要卸载。** 等采集结束，解压安装包，把新版「客服洞察工作台」内的文件覆盖到原来含 `manifest.json` 的目录。在 `chrome://extensions` 里点「重新加载」，再刷新生意参谋和工作台页面。确认工作台右上角显示 0.13.0。
 
 **首次安装** 请解压插件安装包，打开 Chrome 扩展管理页，开启开发者模式，点「加载已解压的扩展程序」，选择含 `manifest.json` 的文件夹。
 
@@ -65,6 +73,8 @@ Chrome 采集工作台与跨类目客服聊天分析 Skill。
 采集器基于维护者提供的油猴脚本整合修改，维护者已确认允许公开。保留代码中的来源说明。项目采用 MIT 许可证。
 
 ## 开发核验
+
+- `node tests/browser-storage.mjs workbench` 模拟空间不足、续采及清理。`node tests/browser-snapshot-cleanup.mjs workbench` 验证转化统计、批次删除和重开。
 
 - `python build-skill.py` 只打包技能白名单文件。[分批工作流与命令](客服聊天分析Skill/references/large-batches.md)
 - `python -B tests/review_test.py` 验证跨类去重、续跑、引用、脱敏、长聊天与异常输入。使用 `node tests/review_integration.mjs` 核对插件两种导出格式。

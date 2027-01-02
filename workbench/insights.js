@@ -55,6 +55,7 @@ function inspect(c){
   if(cache.has(c))return cache.get(c);
   const topics=new Map();
   const phrases=new Map(),unclassified=[];
+  let roundSeconds=0,roundCount=0;
   let first=-1,reply=-1,sent=0,buyer=0,repeat,miss,open;
   let awaiting=[],answering=[];
   let pending=-1, later, hold, lastQuestion=-1;
@@ -70,6 +71,7 @@ function inspect(c){
       sent++;
       if(pending>=0){
         const seconds=(time(m)-time(c.messages[pending]))/1000;
+        if(seconds>=0){roundSeconds+=seconds;roundCount++;}
         if(reply>=0 && seconds>=0 && (!later||seconds>later.seconds))later={at:pending,reply:i,seconds,later:true};
         pending=-1;
       }
@@ -137,7 +139,7 @@ function inspect(c){
   finish();
   if(awaiting.length)open=awaiting[0];
   const wait=reply<0?NaN:(time(c.messages[reply])-time(c.messages[first]))/1000;
-  const result={phrases,topics,custom,later,hold,unanswered:new Map(awaiting.map(q=>[q.index,q])),first,reply,sent,buyer,repeat,miss,open,unclassified,wait:wait>=0?wait:null};
+  const result={roundSeconds,roundCount,phrases,topics,custom,later,hold,unanswered:new Map(awaiting.map(q=>[q.index,q])),first,reply,sent,buyer,repeat,miss,open,unclassified,wait:wait>=0?wait:null};
   cache.set(c,result);
   return result;
 }
@@ -158,22 +160,46 @@ export function summarize(data,staff='',focus=null){
   const frequency=recurringTerms(data);
   const topicsOf=s=>[...s.topics.values(),...[...s.custom.values()].filter(q=>frequency.get(q.index)>=2)];
   const visible=focus?new Set(focus):null;
-  const agents=new Map();
+  // The sale export may use an account label instead of the reception nickname.
+  // A chat key encodes shop, account, buyer and day. Never join by masked nickname.
+  const agents=new Map(), receptionByKey=new Map(),payments=new Map();
+  const sale=data.batches.find(b=>b.manifest.page_key==='transaction');
+  const days=sale?.coverageDays ? new Set(sale.coverageDays) : null;
+  function covered(day){
+    if(!sale||!day)return false;
+    if(days)return days.has(day);
+    const m=sale.manifest;
+    return m.complete===true && day>=(m.query_start_date||data.start) && day<=(m.query_end_date||data.end);
+  }
+  for(const row of sale?.records||[]){
+    const key=row['聊天键'],paid=time({timestamp:row['付款时间']});
+    if(blank(key)||!Number.isFinite(paid)||/等待买家付款|未付款|未支付/.test(row['支付状态']||''))continue;
+    if(!payments.has(key))payments.set(key,[]);
+    payments.get(key).push({paid,row});
+  }
+  for(const row of categoryRecords(data,'reception')){
+    const k=row['聊天键'];
+    if(blank(k))continue;
+    if(!receptionByKey.has(k))receptionByKey.set(k,row);
+    else if(staffName(receptionByKey.get(k)||{})!==staffName(row))receptionByKey.set(k,null);
+  }
   const reception=categoryRecords(data,'reception',staff);
   for(const row of reception){
     const name=staffName(row);
-    if(!agents.has(name))agents.set(name,{name,people:new Set(),missing:0,records:0,chats:[],buyer:0,sent:0,waits:[],slow:[],open:[],later:[],delayed:[],waiting:[],repeat:[]});
+    if(!agents.has(name))agents.set(name,{name,people:new Set(),loadByHour:Array(24).fill(0),roundCount:0,roundSeconds:0,eligible:[],paid:[],unmatched:[],asked:[],noReply:[],fast:[],missing:0,records:0,chats:[],buyer:0,sent:0,waits:[],slow:[],open:[],later:[],delayed:[],waiting:[],repeat:[]});
     const a=agents.get(name);
     a.records++;
     if(blank(row['买家匿名ID']))a.missing++;else a.people.add(row['买家匿名ID']);
     const h=/[T ]([01]?\d|2[0-3]):[0-5]\d/.exec(row['开始时间']||'');
     if(h){
-      const slot=hours[Number(h[1])];slot.value++;
+      const slot=hours[Number(h[1])];slot.value++;a.loadByHour[Number(h[1])]++;
       if(row['聊天键'])slot.entries.add(row['聊天键']);
     }
   }
   for(const c of data.chats){
-    if(staff&&c.staff!==staff)continue;
+    const rec=receptionByKey.get(c.key);
+    const owner=rec?staffName(rec):c.staff;
+    if(staff&&owner!==staff)continue;
     const s=inspect(c);
     if(!c.messages.length)continue;
     const base={chat:c,at:s.first,reply:s.reply};
@@ -199,8 +225,22 @@ export function summarize(data,staff='',focus=null){
       for(const [key,phrase] of s.phrases)add(raw,key,phrase.name,{chat:c,at:phrase.at});
     }
     if(c.categories.includes('lost'))for(const q of topics)add(lost,q.index,q.name,{...base,...q},q.tip);
-    const a=agents.get(c.staff);
+    const a=rec===null?null:agents.get(owner);
     if(a&&c.categories.includes('reception')){
+      a.roundCount+=s.roundCount;a.roundSeconds+=s.roundSeconds;
+      if(s.first>=0){
+        a.asked.push(base);
+        if(s.reply<0)a.noReply.push(base);
+        if(s.wait!==null&&s.wait<=30)a.fast.push({...base,seconds:s.wait});
+        const start=time(c.messages[s.first]);
+        const day=Number.isFinite(start)?new Date(start+28800000).toISOString().slice(0,10):'';
+        if(rec&&covered(day)){
+          a.eligible.push(base);
+          const hit=payments.get(c.key)?.some(({paid,row})=>paid>=start &&
+            ['客服账号ID','买家匿名ID'].every(k=>blank(rec[k])||blank(row[k])||rec[k]===row[k]));
+          (hit?a.paid:a.unmatched).push(base);
+        }
+      }
       a.chats.push(base);a.buyer+=s.buyer;a.sent+=s.sent;
       if(s.wait!==null)a.waits.push(s.wait);
       if(s.wait>=180)a.slow.push({...base,seconds:s.wait});
@@ -272,6 +312,9 @@ export function summarize(data,staff='',focus=null){
   const team=[...agents.values()].sort((a,b)=>b.records-a.records);
   for(const a of team){
     const n=a.waits.sort((x,y)=>x-y).length;
+    a.meanFirst=n?a.waits.reduce((x,y)=>x+y,0)/n:null;
+    a.meanReply=a.roundCount?a.roundSeconds/a.roundCount:null;
+    a.conversion=a.eligible.length?a.paid.length/a.eligible.length:null;
     a.p90=n?a.waits[Math.ceil(.9*n)-1]:null;
     a.median=n?(a.waits[(n-1)>>1]+a.waits[n>>1])/2:null;
   }

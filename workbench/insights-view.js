@@ -1,7 +1,7 @@
 import {summarize} from './insights.js';
 import {PAGES} from './core.js';
 const $=id=>document.getElementById(id);
-const duration=n=>n===null?'—':n<60?Math.round(n)+' 秒':Math.floor(n/60)+' 分 '+Math.floor(n%60)+' 秒';
+const duration=n=>n==null?'—':n<59.5?Math.round(n)+' 秒':Math.floor(Math.round(n)/60)+' 分 '+Math.round(n)%60+' 秒';
 const cut=(s,n=115)=>s.length>n?s.slice(0,n)+'…':s;
 const cases=[
   ['miss','问到货，回复只提发货','核对收货地区和最晚收货日。可以先问「您希望哪天前收到，寄到哪个区？我帮您核对运输时间。」'],
@@ -184,6 +184,23 @@ export function createInsights({showChat,esc,fmt,table}){
         });
       }
       const link=(list,title)=>list.length?action(fmt(list.length),()=>review(title,list),'number-link'):'0';
+      const pct=(v,n)=>n?(100*v/n).toFixed(1)+'%':'—';
+      const performance=document.createElement('section');
+      performance.className='issue-matrix follow-review';
+      const eligible=s.team.reduce((t,a)=>t+a.eligible.length,0),paid=s.team.reduce((t,a)=>t+a.paid.length,0);
+      const asked=s.team.reduce((t,a)=>t+a.asked.length,0);
+      performance.innerHTML='<h3>聊天转化率与回复时长</h3><p class="insight-note">'+
+        (eligible?'咨询后能关联付款的聊天占 '+pct(paid,eligible)+'（'+fmt(paid)+' / '+fmt(eligible)+' 段）。另有 '+fmt(asked-eligible)+' 段买家发言聊天缺时间或成交覆盖，未计入。':'当前没有能同时核对咨询时间和成交覆盖的聊天，转化率显示为 —。')+' 点击数量查看原话。</p>'+
+        table(['客服','聊天转化率','关联付款 / 可核对','未关联付款','平均首回','平均每轮回复','有效轮次','30 秒内首回','未见首回 / 有买家发言'],s.team.map(a=>[
+          esc(a.name),a.conversion===null?'—':'<strong>'+pct(a.paid.length,a.eligible.length)+'</strong><div style="height:4px;background:#e9edfa;margin-top:4px"><div style="height:100%;background:#4862ef;width:'+(100*a.conversion)+'%"></div></div>',
+          a.eligible.length?link(a.paid,a.name+' · 咨询后关联付款')+' / '+fmt(a.eligible.length):'—',
+          a.eligible.length?link(a.unmatched,a.name+' · 未关联付款（可能跨日、跨客服或缺少关联信息）'):'—',
+          duration(a.meanFirst),duration(a.meanReply),fmt(a.roundCount),
+          a.waits.length?link(a.fast,a.name+' · 30 秒内首回')+' / '+fmt(a.waits.length)+'（'+pct(a.fast.length,a.waits.length)+'）':'—',
+          a.asked.length?link(a.noReply,a.name+' · 未见首回')+' / '+fmt(a.asked.length):'—'
+        ]))+
+        '<details><summary>转化和回复怎么算？</summary><p class="insight-note">按接待聊天键去重，仅统计有买家发言且成交明细完整覆盖该日的可计时聊天。同一聊天键在首次发言后有付款时间就计一次，含后续退款。静默订单、跨天或转接可能无法关联。受原筛选范围影响，未关联不代表没买，此比例不能替代平台询单转化率。</p><p class="insight-note">连续买家消息算一轮，从第一条算到下一条客服回复。平均首回、30 秒内首回只看首轮可计时的聊天，每轮平均按全部有效轮次计算。未回复单列，夜间等待和自动回复可能影响时长。</p></details>';
+      service.prepend(performance);
       const follow=document.createElement('section');
       follow.className='issue-matrix follow-review';
       const delayed=s.team.flatMap(a=>a.delayed).sort((a,b)=>b.seconds-a.seconds);
@@ -204,10 +221,12 @@ export function createInsights({showChat,esc,fmt,table}){
           '<p class="insight-note">P90 表示约九成有效聊天在这段时间内收到首次回复。后续等待从买家下一轮发言算到客服再回复，未回复的单列。自动回复、转接和非工作时间会影响结果，请结合原话看。</p>';
         service.append(follow);
       }
-      $('staff-table').innerHTML='<h3>各客服接待与回复</h3>'+table(['客服','接待明细','买家人数','有消息聊天','买家消息','客服消息','首回中位数','≥ 3 分钟','提问未见回复'],s.team.map(a=>[
+      $('staff-table').innerHTML='<h3>各客服接待与回复</h3>'+table(['客服','接待明细','买家人数','有消息聊天','买家消息','客服消息','首回中位数','≥ 3 分钟','提问未见回复','每段客服消息','最忙时段（接待条数）'],s.team.map(a=>[
         esc(a.name),fmt(a.records),a.people.size?fmt(a.people.size)+(a.missing?' *':''):'—',link(a.chats,a.name+' · 接待聊天'),
         a.chats.length?fmt(a.buyer):'—',a.chats.length?fmt(a.sent):'—',duration(a.median),
-        a.waits.length?link(a.slow,a.name+' · 首回至少 3 分钟'):'—',a.chats.length?link(a.open,a.name+' · 提问后未见回复'):'—'
+        a.waits.length?link(a.slow,a.name+' · 首回至少 3 分钟'):'—',a.chats.length?link(a.open,a.name+' · 提问后未见回复'):'—',
+        a.chats.length?(a.sent/a.chats.length).toFixed(1):'—',
+        Math.max(...a.loadByHour)?a.loadByHour.flatMap((n,i)=>n===Math.max(...a.loadByHour)?[i+' 时']:[]).join('、')+'（'+fmt(Math.max(...a.loadByHour))+'）':'—'
       ]))+'<p class="insight-note">人数按每位客服的买家匿名 ID 去重，* 表示部分缺失。消息按接待关联聊天统计，剔除可识别的平台通知，可能含自动回复。首回从买家首次发言算到下一条客服消息，只计时间有效的对话。提问未见回复仅表示当前记录中未找到后续客服消息。</p>';
     }else service.innerHTML='<p class="insight-note">当前范围没有接待明细，无法统计接待量和首回时间。</p>';
   }

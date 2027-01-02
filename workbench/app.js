@@ -2,7 +2,7 @@ import {createReview} from './review-ui.js';
 import {createInsights} from './insights-view.js';
 import {checkZipSize} from './zip.js';
 import {inboxList,inboxRemove} from './inbox.js';
-import {saveSnapshot,listSnapshots,getSnapshot,hasSnapshot,listMetadata,archiveId,expandArchive} from './history-store.js';
+import {identity,deleteSnapshot,saveSnapshot,listSnapshots,getSnapshot,hasSnapshot,listMetadata,archiveId,expandArchive} from './history-store.js';
 import {datasetFingerprint} from './local-ai.js';
 import {PAGES,TOPICS,isPlatformMessage,categoryRecords,dailyCounts} from './core.js';
 const $=id=>document.getElementById(id),fmt=n=>Number(n).toLocaleString('zh-CN');
@@ -38,6 +38,13 @@ function importInWorker(buffer){return new Promise((resolve,reject)=>{
 
 function openDb(){return dbPromise??=new Promise((resolve,reject)=>{const req=indexedDB.open('journey-customer-insights',1);req.onupgradeneeded=()=>req.result.createObjectStore('local');req.onsuccess=()=>resolve(req.result);req.onerror=()=>reject(req.error);});}
 async function store(key,value){
+  return navigator.locks.request('journey-workspace-write',async()=>{
+    const pointer=archiveId(value?.data);
+    if(pointer&&!await hasSnapshot(pointer))throw Error('该历史批次已被清理，请重新导入 ZIP。');
+    return writeWorkspace(key,value);
+  });
+}
+async function writeWorkspace(key,value){
   const snapshotId=archiveId(value?.data);
   if(snapshotId)value={...value,data:null,snapshotId};
   const db=await openDb();
@@ -58,7 +65,7 @@ async function read(key){const db=await openDb();return new Promise((resolve,rej
 function status(message,error=false){$('status').hidden=!message;$('status').textContent=message;$('status').classList.toggle('error',error);}
 function busy(value){
   state.busy=value;
-  for(const id of ['return-shop','import-button','empty-import','zip-input','clear-data','staff','search','search-go','reset-filter','all-categories','select-page','chat-page-size','clear-selection','local-ai-open','local-scope','receive-collection','history-open','history-merge','history-range','history-select','history-start','history-end'])$(id).disabled=value;
+  for(const id of ['return-shop','import-button','empty-import','zip-input','clear-data','staff','search','search-go','reset-filter','all-categories','select-page','chat-page-size','clear-selection','local-ai-open','local-scope','receive-collection','disk-old','disk-delete','history-open','history-merge','history-range','history-select','history-start','history-end'])$(id).disabled=value;
   review.refresh();
   $('local-task-download').disabled=value||!state.pendingLocal;
   $('local-ai-open').disabled=value||!state.data;
@@ -208,7 +215,7 @@ async function importFile(file){
     status(`已导入 ${data.batches.length} 类明细，${fmt(data.chats.filter(c=>c.messages.length).length)} 段含消息聊天。${data.warnings.length?data.warnings.join('；'):'文件校验通过；未进行平台在线对账。'}`,data.warnings.length>0);
     return true;
   }catch(e){
-    const message=e.name==='QuotaExceededError'?'本机空间不足，请保留 ZIP，腾出空间后重试':e.message;
+    const message=/quotaexceeded|FILE_ERROR_NO_SPACE|disk full/i.test(e.name+' '+e.message)?'本机空间不足，请保留 ZIP，腾出空间后重试':e.message;
     status('导入失败：'+message+'。原有数据未替换。',true);
     return false;
   }finally{busy(false);$('zip-input').value='';renderChats();}
@@ -327,8 +334,32 @@ async function refreshHistory(){
     $('history-bounds').textContent='';
     historyFeedback();
   }
-  const rows=(await listMetadata()).filter(r=>!r.derived);
+  const history=await listMetadata(),rows=history.filter(r=>!r.derived);
+  const currentId=await identity(d);
+  const estimate=await navigator.storage?.estimate?.().catch(()=>null);
   if(stamp!==historyEpoch||state.data!==d)return;
+  $('disk-stats').textContent='工作台共 '+history.length+' 个历史批次'+(estimate?' · 整个扩展占用约 '+(estimate.usage/1048576).toFixed(1)+' MiB（含 AI 和其他数据）':'');
+  const spare=history.filter(r=>r.id!==currentId);
+  $('disk-old').replaceChildren(new Option(spare.length?'选择要删除的批次':'暂无可清理批次',''),...spare.map(r=>new Option((r.derived?'合并视图 · ':'')+r.shop+' · '+r.start+' ~ '+r.end+' · '+new Date(r.at).toLocaleString('zh-CN'),r.id)));
+  $('disk-old').onchange=()=>{$('disk-note').textContent='';};
+  $('disk-delete').onclick=async()=>{
+    if(state.busy||review.running()||state.data!==d)return;
+    const old=spare.find(r=>r.id===$('disk-old').value);
+    if(!old){$('disk-note').textContent='请先选择要删除的历史批次。';return;}
+    if(!confirm('确认已保留备份？将永久删除 '+$('disk-old').selectedOptions[0].textContent+' 及该批次内的旧报告和本地任务。'))return;
+    busy(true);
+    try{
+      await navigator.locks.request('journey-workspace-write',async()=>{
+        const before=workspaceRevision;
+        const saved=await read('workspace');
+        workspaceRevision=before;
+        if((saved?.revision||0)!==before||old.id===currentId||old.id===saved?.snapshotId)throw Error('工作区已更新，未清理。请刷新后再试。');
+        await deleteSnapshot(old.id,old.at,old.revision);
+      });
+      $('disk-note').textContent='已删除所选批次。磁盘占用可能稍后更新。';
+      await refreshHistory();
+    }catch(e){$('disk-note').textContent=e.message;}finally{busy(false);}
+  };
   const select=$('history-select'),previous=select.value;
   const mine=rows.filter(r=>r.shop===d.shop);
   if(mine.length){

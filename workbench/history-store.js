@@ -1,9 +1,29 @@
 import {unpackData} from './packed-data.js';
 import {datasetFingerprint} from './local-ai.js';
 let database;
-function open(){return database??=new Promise((resolve,reject)=>{const r=indexedDB.open('journey-customer-history',1);r.onupgradeneeded=()=>r.result.createObjectStore('snapshots',{keyPath:'id'});r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error);});}
+function open(){return database??=new Promise((resolve,reject)=>{const r=indexedDB.open('journey-customer-history',1);r.onupgradeneeded=()=>r.result.createObjectStore('snapshots',{keyPath:'id'});r.onsuccess=()=>{r.result.onclose=r.result.onversionchange=()=>{database=null;r.result.close();};resolve(r.result);};r.onerror=()=>{database=null;reject(r.error);};});}
 const metadata=new Map(), fingerprints=new WeakMap(),archiveIds=new WeakMap();
 export const archiveId=data=>archiveIds.get(data);
+export async function identity(data){
+  if(!data)return null;
+  const id=fingerprints.get(data)||await datasetFingerprint(data);
+  fingerprints.set(data,id);return id;
+}
+export async function deleteSnapshot(id,at,revision){
+  const db=await open();
+  await new Promise((resolve,reject)=>{
+    const tx=db.transaction('snapshots','readwrite'),store=tx.objectStore('snapshots');
+    const request=store.get(id);
+    tx.onabort=()=>reject(tx.error||Error('批次已更新，请刷新后重试。'));
+    tx.oncomplete=resolve;
+    request.onsuccess=()=>{
+      const row=request.result;
+      if(!row||row.at!==at||(row.workspace?.revision||0)!==revision)return tx.abort();
+      store.delete(id);
+    };
+  });
+  metadata.delete(id);
+}
 export async function expandArchive(packed,id){
   const data=await unpackData(packed);
   fingerprints.set(data,id);
@@ -11,7 +31,7 @@ export async function expandArchive(packed,id){
   return data;
 }
 function remember({id,shop,start,end,at,workspace}){
-  metadata.set(id,{id,shop,start,end,at,derived:!!workspace?.data?.isMergedHistory});
+  metadata.set(id,{id,shop,start,end,at,revision:workspace?.revision||0,derived:!!workspace?.data?.isMergedHistory});
 }
 async function lookup(id,keyOnly){
   const db=await open();

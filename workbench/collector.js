@@ -746,6 +746,138 @@
         };
     }
 
+    const spaceHelp = '本机可用空间不足，采集已暂停。请先给 Chrome 配置所在磁盘腾出空间，或在「存储管理」备份并清理旧记录。保留本站数据，回到原日期继续运行队列。';
+    function storageProblem(err) {
+        if (/FILE_ERROR_NO_SPACE|disk full|no space left|quotaexceeded|quota exceeded|storage quota|空间不足/i.test([err?.name,err?.message,err?.cause?.message].join(' ')))
+            return new ExporterError('storage_full',spaceHelp,{pause:true});
+        if (/connection is closing|database connection is closed|database is closing/i.test(err?.message||''))
+            return new ExporterError('storage_closed','本机数据库已断开，请检查磁盘空间，刷新页面后回到原日期继续。不要清除本站数据。',{pause:true});
+        return err;
+    }
+    const mib=1048576;
+    const sizeLabel=b=>b>=1024*mib?(b/(1024*mib)).toFixed(2)+' GiB':(b/mib).toFixed(1)+' MiB';
+    let checkTime=0, probe;
+    async function inspectSpace(enforce=false) {
+        let stat;
+        try {stat=await navigator.storage?.estimate?.();} catch (_) {}
+        const valid=Number.isFinite(stat?.usage)&&stat?.quota>0;
+        const left=valid?Math.max(0,stat.quota-stat.usage):Infinity;
+        const el=ui('[data-space]');
+        if(el)el.textContent=valid?'本站已用约 '+sizeLabel(stat.usage)+' · 配额剩余约 '+sizeLabel(left)+'。包含本站其他数据，实际磁盘余量请在系统查看。':'浏览器未提供用量，请在系统查看磁盘剩余空间。';
+        if(enforce&&left<512*mib)setStatus('本站配额剩余不足 512 MiB，建议分段采集并备份。',true);
+        const summary=ui('.journey-storage summary');
+        if(summary)summary.textContent='存储管理 · '+(left<512*mib?'剩余配额偏低，请检查空间':'备份与清理历史');
+        if(enforce&&left<64*mib)throw storageProblem(Error('空间不足'));
+    }
+    async function guardSpace(force=false){
+        if(!force&&state.fatalError?.code==='storage_full')throw state.fatalError;
+        if(probe)return probe;
+        if(!force&&Date.now()-checkTime<3000)return;
+        checkTime=Date.now();
+        probe=inspectSpace(true).catch(error=>{
+            if(state.runningPromise){
+                state.fatalError=error;
+                for(const controller of state.requestControllers)controller.abort();
+            }
+            throw error;
+        }).finally(()=>{probe=null;});
+        return probe;
+    }
+    const protectedBatch=id=>state.queryQueue.some(q=>q.batchId===id)||state.currentBatchId===id||state.runningQuery?.batchId===id;
+    let cleanupRows=[],spaceEpoch=0;
+    function cleanupSelection(){
+        return cleanupRows[Number(ui('[data-old]')?.value)] || null;
+    }
+    async function refreshStorage(){
+        const select=ui('[data-old]'),epoch=++spaceEpoch;
+        if(!select)return;
+        await inspectSpace();
+        const rows=await dbAll('batches');
+        if(epoch!==spaceEpoch||select!==ui('[data-old]'))return;
+        const sets=new Map();
+        for(const b of rows){
+            if(!PAGE_ADAPTERS[b.page_key]||!b.shop_id||!b.shop_verified||b.status!=='complete'||protectedBatch(b.id))continue;
+            const label=b.shop_id+' · '+b.query_start_date+' ~ '+b.query_end_date;
+            if(!sets.has(label))sets.set(label,{label,items:[]});
+            sets.get(label).items.push(b);
+        }
+        // A workbench ZIP accepts at most one task per category. Separate repeated filters.
+        cleanupRows=Array.from(sets.values()).flatMap(group=>{
+            if(new Set(group.items.map(b=>b.page_key)).size===group.items.length)return [group];
+            return group.items.map(b=>({label:group.label+' · '+pageName({pageKey:b.page_key})+' · '+new Date(b.updated_at).toLocaleString('zh-CN'),items:[b]}));
+        }).sort((a,b)=>a.label.localeCompare(b.label));
+        select.replaceChildren(new Option(cleanupRows.length?'请选择已完成的历史任务':'没有可清理的已完成任务','-1'));
+        cleanupRows.forEach(({label,items},i)=>select.add(new Option(label+' · '+items.length+' 项 · '+items.reduce((n,b)=>n+Number(b.platform_record_count||0),0)+' 条',String(i))));
+        renderControls();
+    }
+    async function removeCompleted(group){
+        const db=await openDb();
+        const ids=new Set(group.items.map(b=>b.id));
+        if(!ids.size||[...ids].some(protectedBatch))throw Error('当前任务受保护，请刷新列表。');
+        const prune=lists=>lists.map(list=>list.filter(q=>!ids.has(q.batchId))).filter(list=>list.length);
+        await new Promise((resolve,reject)=>{
+            const scoped=['sessions','messages','consultations','list_pages'];
+            const tx=db.transaction(['settings','batches','chat_cache',...scoped],'readwrite');
+            let reason='';
+            function cancel(){reason='任务已变化，未清理。请刷新页面再试。';tx.abort();}
+            tx.onabort=()=>reject(reason?Error(reason):tx.error||Error('未能完成清理。'));
+            tx.oncomplete=resolve;
+            const store=tx.objectStore('settings'),q=store.get('queue');
+            q.onsuccess=()=>{
+                const record=q.result||{id:'queue',queries:[],ranges:[]};
+                if((record.version||0)!==revision||record.queries.some(v=>ids.has(v.batchId)))return cancel();
+                store.put({...record,version:revision+1,ranges:prune(record.ranges||[])});
+                const batches=tx.objectStore('batches'),cache=tx.objectStore('chat_cache');
+                for(const row of group.items){
+                    const check=batches.get(row.id);
+                    check.onsuccess=()=>{
+                        const b=check.result;
+                        if(!b||b.status!=='complete'||b.shop_id!==row.shop_id||b.updated_at!==row.updated_at)return cancel();
+                        batches.delete(row.id);
+                        for(const name of scoped){
+                            const source=tx.objectStore(name),index=source.index('batch_id');
+                            const cursor=name==='sessions'?index.openCursor(row.id):index.openKeyCursor(row.id);
+                            cursor.onsuccess=()=>{
+                                const c=cursor.result;if(!c)return;
+                                if(name==='sessions'&&c.value.chat_key){
+                                    const key=c.value.chat_key,r=cache.get(key);
+                                    r.onsuccess=()=>{if(ids.has(r.result?.source_batch_id))cache.delete(key);};
+                                }
+                                source.delete(c.primaryKey);c.continue();
+                            };
+                        }
+                    };
+                }
+            };
+        });
+        revision++;
+        const remaining=prune([...groups.values()]);
+        groups.clear();
+        for(const list of remaining)groups.set(rangeKey(list[0]),list);
+    }
+    async function cleanStorage(cacheOnly){
+        if(isBusy())return;
+        const group=cleanupSelection();
+        if(!cacheOnly&&!group)throw Error('请先选择历史任务。');
+        const question=cacheOnly?'仅清除本站所有店铺的共享聊天缓存？已保存任务、聊天和工作台不受影响。下次跨任务可能需要重新读取。':
+            '确认已保存并检查 ZIP 备份？将永久删除采集历史 '+group.label+' 的 '+group.items.length+' 项（'+group.items.map(b=>pageName({pageKey:b.page_key})).join('、')+'），包括对应的消息和旧队列记录。工作台副本保留。';
+        if(!window.confirm(question))return;
+        changing=true;renderControls();
+        try{
+            await exclusiveTask(async()=>{
+                if(!cacheOnly)return removeCompleted(group);
+                const db=await openDb();
+                await new Promise((resolve,reject)=>{
+                    const tx=db.transaction('chat_cache','readwrite');
+                    tx.oncomplete=resolve;tx.onabort=()=>reject(tx.error||Error('缓存清理失败'));
+                    tx.objectStore('chat_cache').clear();
+                });
+            });
+        }finally{changing=false;renderQueue();renderControls();}
+        ui('[data-space-note]').textContent=cacheOnly?'已清共享缓存。':'已删除所选采集历史。';
+        await refreshStorage();await refreshHistory();
+    }
+
     function openDb() {
         if (typeof indexedDB === 'undefined') return Promise.reject(new ExporterError('indexeddb_unavailable', '当前浏览器不支持 IndexedDB'));
         if (dbPromise) return dbPromise;
@@ -794,7 +926,7 @@
         return new Promise((resolve, reject) => {
             const transaction = db.transaction(storeNames, 'readwrite');
             transaction.oncomplete = () => resolve();
-            transaction.onabort = transaction.onerror = () => reject(new ExporterError('storage_error', `本地保存失败：${transaction.error?.message || '事务中断'}`, { pause: true }));
+            transaction.onabort = () => reject(storageProblem(transaction.error)||new ExporterError('storage_error', `本地保存失败：${transaction.error?.message || '事务中断'}`, { pause: true }));
             try {
                 for (const [name, keys] of Object.entries(deletes || {})) {
                     if (!keys || !keys.length) continue;
@@ -806,7 +938,7 @@
                     const store = transaction.objectStore(name);
                     for (const row of rows) store.put(row);
                 }
-            } catch (error) { transaction.abort(); reject(new ExporterError('storage_error', error.message, { pause: true })); }
+            } catch (error) { try{transaction.abort();}catch(_){} reject(storageProblem(new ExporterError('storage_error',error.name+' '+error.message,{pause:true}))); }
         });
     }
 
@@ -1478,7 +1610,9 @@
 
     async function stopAtSafePoint() {
         if (state.stopRequested) throw new ExporterError('stopped', '用户已停止任务');
+        if(state.runningPromise)await guardSpace();
         while (state.pauseRequested) {
+            if(state.fatalError)throw state.fatalError;
             state.phase = 'paused';
             setStatus('已暂停；点击“继续采集”恢复，或点击“停止”保存已采集结果。');
             renderControls();
@@ -1766,6 +1900,7 @@
             runtime.existingMsgIdsByChat.set(first.chat_key, deduped.map(m => m.id));
             return { ...session, network_requested: true };
         } catch (error) {
+            if (error.code==='storage_error'||error.code==='storage_full'||storageProblem(error)!==error)throw storageProblem(error);
             if (error.code === 'stopped') {
                 const pending = { ...base, status: 'pending', failure_reason: '', captured_at: new Date().toISOString() };
                 await runtime.writeBuffer.enqueue({
@@ -1800,6 +1935,7 @@
         state.forceRefresh = Boolean(state.modal?.querySelector('[data-role="force-refresh"]')?.checked);
         let activeBatchId = '';
         state.runningPromise = exclusiveTask(async () => {
+            await guardSpace(true);
             const pageKey = explicitQuery?.pageKey || state.currentPage?.key || detectCurrentPerformancePage().key;
             const selected = explicitQuery || state.currentQuery || detectExportQuery(pageKey);
             const pendingQuery = { ...selected, params: { ...selected.params } };
@@ -1820,6 +1956,7 @@
             renderQuery(query);
             let batch = await dbGet('batches', query.batchId);
             const resumeFailed = true;
+            const resuming = batch && batch.status!=='complete' && !state.forceRefresh;
             batch = {
                 ...(batch || {}),
                 id: query.batchId,
@@ -1893,7 +2030,15 @@
                 growEvery: state.config.aimdGrowEvery
             });
             state.adaptiveConcurrency = pacer.concurrency;
-            const writeBuffer = new SessionWriteBuffer();
+            const verified=new Set();
+            if(resuming)for(const existing of existingSessions){
+                const key=existing.chat_key;
+                const count=existingMsgIdsByChat.get(key)?.length||0;
+                if(existing.status==='success' && count>0 && count===existing.message_count &&
+                    existing.data_id===groups.get(key)?.[0]?.data_id &&
+                    cacheReusable({...existing,messages:{length:count},cached_at:existing.captured_at},existing.data_id))verified.add(key);
+            }
+            const writeBuffer = new SessionWriteBuffer({maxSessions:12,flushIntervalMs:1000});
             const runtime = { existingSessionsMap, existingMsgIdsByChat, prefetchedCacheMap, pacer, writeBuffer };
 
             let nextIndex = 0;
@@ -1914,7 +2059,12 @@
                     if (groupIndex >= groupedRows.length) return;
                     const group = groupedRows[groupIndex];
                     try {
-                        const session = await processSession(batch, group, resumeFailed, query, runtime);
+                        let session;
+                        if(verified.has(group[0].chat_key)){
+                            const saved=existingSessionsMap.get(group[0].chat_key);
+                            session={...saved,cache_hit:true};
+                            await writeBuffer.enqueue({consultations:group.map(row=>({...row,buyer_raw:saved.buyer_raw,capture_status:saved.status,failure_reason:'',captured_at:saved.captured_at}))});
+                        }else session=await processSession(batch, group, resumeFailed, query, runtime);
                         if (session?.status === 'success') state.progress.success += 1;
                         if (session?.status === 'empty') state.progress.empty += 1;
                         if (session?.status === 'failed') state.progress.failed += 1;
@@ -1927,8 +2077,8 @@
                         }
                     } catch (error) {
                         if (error.pause || error.code === 'stopped' || !error.chatRecorded) {
-                            fatalError = error;
-                            state.fatalError = error;
+                            fatalError ||= error;
+                            state.fatalError = fatalError;
                             for (const controller of state.requestControllers) controller.abort();
                             throw error;
                         }
@@ -1967,12 +2117,14 @@
             await refreshSummary({ batch, consultations, sessions, messages });
         }).catch(async error => {
             state.lastError = `${error.code || 'error'}: ${error.message}`;
+            error=storageProblem(error);
+            state.lastError=error.message;
             if (error.code === 'rate_limited') state.adaptiveConcurrency = Math.max(1, Math.floor(state.adaptiveConcurrency / 2));
             if (error.code === 'stopped') state.phase = 'stopped';
             else if (error.pause) state.phase = 'paused';
             else state.phase = 'idle';
             const batch = activeBatchId ? await dbGet('batches', activeBatchId).catch(() => null) : null;
-            if (batch) await dbPut('batches', { ...batch, status: state.phase, failure_reason: state.lastError, updated_at: new Date().toISOString() });
+            if (batch && error.code!=='storage_full') await dbPut('batches', { ...batch, status: state.phase, failure_reason: state.lastError, updated_at: new Date().toISOString() }).catch(()=>{});
             setStatus(error.message, true);
             if (activeBatchId) await refreshSummary().catch(() => {});
         }).finally(() => {
@@ -2004,6 +2156,7 @@
         state.stopRequested = false;
         state.lastError = '';
         state.queueRunningPromise = (async () => {
+            await guardSpace(true);
             const queue = sortQueueQueries(state.queryQueue);
             for (let index = 0; index < queue.length; index += 1) {
                 if (state.queueStopRequested) throw new ExporterError('stopped', '队列已停止；已采集数据保留，可继续运行或下载现有结果');
@@ -2026,7 +2179,7 @@
                 if (state.queueStopRequested) { item.status = 'incomplete'; await persistQueue(); throw new ExporterError('stopped', '队列已停止；未启动后续任务，已采集数据保留'); }
                 if (state.lastError) {
                     item.status = 'incomplete';
-                    await persistQueue();
+                    await persistQueue().catch(()=>{});
                     throw new ExporterError('queue_paused', state.lastError);
                 }
                 const { batch, summary } = await loadBatchCompleteness(item.batchId);
@@ -2043,6 +2196,8 @@
             }
             setStatus(`采集完成。第④步可保存到工作台，或下载 ZIP。`);
         })().catch(error => {
+            error=storageProblem(error);
+            for(const q of state.queryQueue)if(q.status==='running')q.status='incomplete';
             state.lastError = `${error.code || 'error'}: ${error.message}`;
             setStatus(error.message, true);
         }).finally(() => {
@@ -2322,13 +2477,13 @@
         });
     }
 
-    async function exportPackage(queue = false, toWorkbench = false) {
+    async function exportPackage(queue = false, toWorkbench = false, selectedTargets = null) {
         return withExport(async () => {
             if (toWorkbench && (typeof window === 'undefined' || typeof window.__journeySendToWorkbench !== 'function')) {
                 throw new ExporterError('workbench_unavailable', '工作台连接尚未就绪，请刷新重试；也可先下载 ZIP 备份。');
             }
             setStatus(toWorkbench ? '正在本机整理数据，准备保存到工作台…' : '正在本地极速打包，数据不会上传…');
-            const targets = queue ? state.queryQueue : [{ batchId: state.currentBatchId || state.currentQuery?.batchId }];
+            const targets = selectedTargets || (queue ? state.queryQueue : [{ batchId: state.currentBatchId || state.currentQuery?.batchId }]);
             if (!targets.length) throw new ExporterError('no_batch', '没有可导出的任务');
             const files = [], tasks = [], seen = new Set();
             for (const target of targets) {
@@ -2437,7 +2592,7 @@
     function panelHtml() {
         return `<div class="sycm-exporter-card" role="region" aria-label="绩效聊天导出">
   <div class="sycm-exporter-header" title="拖动标题移动，双击复位">
-    <div><span class="sycm-exporter-brand">运营之旅 · 客服洞察　v0.12.4</span><strong>绩效聊天导出</strong></div>
+    <div><span class="sycm-exporter-brand">运营之旅 · 客服洞察　v0.13.0</span><strong>绩效聊天导出</strong></div>
     <button data-action="help" aria-expanded="false" aria-controls="journey-how">使用方法</button>
     <button data-action="fold" aria-label="收起面板" title="收起面板" aria-expanded="true">−</button>
     <button data-action="close" aria-label="关闭面板">×</button>
@@ -2477,6 +2632,16 @@
     <div class="sycm-exporter-coverage" aria-label="当前日期范围的六类队列状态"></div>
     <details class="sycm-exporter-queue-details"><summary>查看队列与范围</summary><div class="sycm-exporter-queue-items"></div><button data-action="queue-clear">清空队列（保留历史数据）</button><p data-parked class="sycm-exporter-note" hidden></p></details>
   </section>
+  <details class="journey-storage">
+    <summary>存储管理 · 备份与清理历史</summary>
+    <p data-space role="status"></p>
+    <p>按店铺和日期清理已完成的采集。当前队列和未完成任务受保护。请先确认 ZIP 已保存，删除后不能撤销。</p>
+    <select data-old aria-label="选择要清理的采集历史"></select>
+    <div class="sycm-exporter-actions"><button data-action="space-check">刷新占用</button><button data-action="old-backup">备份所选</button><button data-action="old-remove">清理所选</button></div>
+    <p data-space-note role="status"></p>
+    <button data-action="space-cache">仅清共享聊天缓存</button>
+    <p>清缓存保留历史和续采记录。工作台副本请在「数据管理」中单独清理。</p>
+  </details>
   <section class="sycm-exporter-section" data-section="3">
     <div class="sycm-exporter-title"><h3>③ 运行采集</h3><button data-action="queue-run">运行队列</button></div>
     <div class="sycm-exporter-queue">加入至少一个类别后，就能运行队列。</div>
@@ -2604,7 +2769,13 @@
   &.folded .sycm-exporter-header strong:after{content:attr(data-compact);font-size:14px}
   &.folded .sycm-exporter-header strong:before{font-size:15px}
 }
-@media(max-width:520px){#sycm-product-chat-exporter-modal{left:auto;right:8px;top:8px}}`;
+@media(max-width:520px){#sycm-product-chat-exporter-modal{left:auto;right:8px;top:8px}}
+
+.sycm-exporter-card .journey-storage{padding:10px 0;font-size:12px;line-height:1.6;color:#4e5f78}
+.sycm-exporter-card .journey-storage summary{cursor:pointer;color:#3651c9;font-weight:600}
+.sycm-exporter-card .journey-storage p{margin:6px 0}
+.sycm-exporter-card .journey-storage select{width:100%;max-width:100%;height:34px;border:1px solid #d2dcfa;border-radius:6px;background:white;color:#1d3153}
+.sycm-exporter-card .journey-storage [data-space-note],.sycm-exporter-card button[data-action="old-remove"]{color:#a03721}`;
         document.head.appendChild(style);
     }
 
@@ -2617,6 +2788,7 @@
     }
 
     function setStatus(message, error) {
+        if(error)message=storageProblem(Error(message)).message;
         if (exportFeedback) return stepFeedback(exportFeedback,message,error);
         const element = ui('.sycm-exporter-status');
         if (!element) return;
@@ -2672,7 +2844,7 @@
                 store.put(record);
             };
             tx.oncomplete = resolve;
-            tx.onabort = () => reject(Error(reason || '队列保存失败，请检查本机空间后重试。'));
+            tx.onabort = () => reject(reason?Error(reason):storageProblem(tx.error||Error('队列保存失败，请检查本机空间后重试。')));
         });
         revision = record.version;
     }
@@ -2902,6 +3074,9 @@
         set('history-load',running || !ui('[data-role="history"]').value);
         for(const name of ['package','consultations','sessions','messages','manifest']) set(name,running || !state.currentBatchId);
         force.disabled = running;
+        ui('[data-old]').disabled=running;
+        const blocked=running||!cleanupSelection()||cleanupSelection().items.some(b=>protectedBatch(b.id));
+        set('old-backup',blocked);set('old-remove',blocked);
     }
 
     function readCurrentContext() {
@@ -2951,7 +3126,9 @@
         const action = (name, handler, feedback = '') => {
             actionButton(name).onclick = async () => {
                 try { await handler(); }
-                catch (e) { if (feedback) stepFeedback(feedback,e.message,true); else setStatus(e.message,true); }
+                catch (e) { e=storageProblem(e);
+                    if(['old-remove','space-cache','old-backup','space-check'].includes(name))ui('[data-space-note]').textContent=e.message;
+                    if (feedback) stepFeedback(feedback,e.message,true); else setStatus(e.message,true); }
                 finally { renderControls(); }
             };
         };
@@ -3101,6 +3278,17 @@
         action('package',()=>exportPackage(false));
         action('diagnostic',()=>downloadDiagnostic());
         ['consultations','sessions','messages','manifest'].forEach((name,i)=>action(name,()=>exportSingle(i)));
+        const storagePanel=ui('.journey-storage');
+        storagePanel.ontoggle=()=>{if(storagePanel.open&&!isBusy())refreshStorage().catch(e=>{if(ui('[data-space-note]'))ui('[data-space-note]').textContent=storageProblem(e).message;});};
+        ui('[data-old]').onchange=()=>{ui('[data-space-note]').textContent='';renderControls();};
+        action('space-check',refreshStorage);
+        action('old-backup',async()=>{
+            const group=cleanupSelection();if(!group||isBusy())return;
+            await exportPackage(true,false,group.items.map(b=>({batchId:b.id,pageKey:b.page_key})));
+            ui('[data-space-note]').textContent='已请求下载。确认文件保存成功后再清理。';
+        });
+        action('old-remove',()=>cleanStorage(false));
+        action('space-cache',()=>cleanStorage(true));
         action('history-refresh',refreshHistory);
         action('history-load',loadHistorySelection);
         ui('[data-role="history"]').onchange=renderControls;
@@ -3199,6 +3387,7 @@
         restoreQueue().then(async () => {
             if (!state.modal || isBusy()) return;
             readCurrentContext();
+            await inspectSpace();
             await refreshHistory();
         }).catch(error => setStatus(error.message,true));
     }
